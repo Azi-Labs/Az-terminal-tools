@@ -24,7 +24,7 @@ use std::sync::Arc;
 use russh::client::{self, Handler, KeyboardInteractiveAuthResponse};
 use russh::keys::*;
 use russh::ChannelMsg;
-use tauri::{AppHandle, Emitter};
+use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::{mpsc, Mutex};
 
 /// 主机公钥没过校验时随错误一起交给前端，前端弹窗给用户看指纹
@@ -85,11 +85,7 @@ impl SshError {
                 "第一次连这台，先核对指纹".into()
             },
             detail: Some(format!("{} · {}", report.algo, report.fingerprint)),
-            host_key: Some(HostKeyInfo {
-                kind: report.kind,
-                algo: report.algo,
-                fingerprint: report.fingerprint,
-            }),
+            host_key: Some(HostKeyInfo { kind: report.kind, algo: report.algo, fingerprint: report.fingerprint }),
             auth: None,
         }
     }
@@ -104,12 +100,7 @@ impl SshError {
     }
     /// 服务器还要问几句才放行
     fn asks(prompts: AuthPrompts) -> Self {
-        Self {
-            message: "服务器还要问你几句".into(),
-            detail: None,
-            host_key: None,
-            auth: Some(prompts),
-        }
+        Self { message: "服务器还要问你几句".into(), detail: None, host_key: None, auth: Some(prompts) }
     }
 }
 
@@ -407,6 +398,8 @@ pub struct ConnectParams {
     pub jump: Option<JumpParams>,
     /// 把 shell 跑在 "tmux" / "screen" 里；不填就是普通 shell
     pub persist: Option<String>,
+    pub sftp_only: Option<bool>,
+    pub test_only: Option<bool>,
     /// 复用哪个会话名。同一条连接每次都用同一个，断线重连才接得回原来那个
     pub persist_name: Option<String>,
 }
@@ -500,35 +493,34 @@ pub async fn ssh_connect(
         forwards: forwards.clone(),
     };
 
-    let mut handle = match &jump {
-        // 走跳板：在跳板机上开一条到目标的 direct-tcpip，拿它当传输层
-        Some(gate) => {
-            let channel = gate
-                .lock()
-                .await
-                .channel_open_direct_tcpip(params.host.clone(), params.port as u32, "127.0.0.1", 0)
-                .await
-                .map_err(|e| SshError::new("跳板机连不到目标机，检查目标地址和跳板机的出网权限", e))?;
-            client::connect_stream(keepalive_config(), channel.into_stream(), handler)
-                .await
-                .map_err(|e| match report.lock().ok().and_then(|mut slot| slot.take()) {
-                    Some(found) => SshError::host_key(found),
-                    None => SshError::new("跳板机后面这台握手失败", e),
+    let mut handle =
+        match &jump {
+            // 走跳板：在跳板机上开一条到目标的 direct-tcpip，拿它当传输层
+            Some(gate) => {
+                let channel = gate
+                    .lock()
+                    .await
+                    .channel_open_direct_tcpip(params.host.clone(), params.port as u32, "127.0.0.1", 0)
+                    .await
+                    .map_err(|e| SshError::new("跳板机连不到目标机，检查目标地址和跳板机的出网权限", e))?;
+                client::connect_stream(keepalive_config(), channel.into_stream(), handler).await.map_err(|e| {
+                    match report.lock().ok().and_then(|mut slot| slot.take()) {
+                        Some(found) => SshError::host_key(found),
+                        None => SshError::new("跳板机后面这台握手失败", e),
+                    }
                 })?
-        }
-        None => client::connect(keepalive_config(), (params.host.as_str(), params.port), handler)
-            .await
-            .map_err(|e| match report.lock().ok().and_then(|mut slot| slot.take()) {
-                Some(found) => SshError::host_key(found),
-                None => SshError::new("连不上服务器，检查地址、端口和网络", e),
-            })?,
-    };
+            }
+            None => client::connect(keepalive_config(), (params.host.as_str(), params.port), handler).await.map_err(
+                |e| match report.lock().ok().and_then(|mut slot| slot.take()) {
+                    Some(found) => SshError::host_key(found),
+                    None => SshError::new("连不上服务器，检查地址、端口和网络", e),
+                },
+            )?,
+        };
 
     // 这次用的凭据：前端给了就用前端的，没给就翻钥匙串
     let typed = if params.auth_type == "key" { params.passphrase.clone() } else { params.password.clone() };
-    let secret = typed
-        .filter(|s| !s.is_empty())
-        .or_else(|| crate::creds::load(&params.conn_id));
+    let secret = typed.filter(|s| !s.is_empty()).or_else(|| crate::creds::load(&params.conn_id));
 
     let mut used = false;
     match authenticate(&mut handle, &params, secret.as_deref(), &mut used).await? {
@@ -566,12 +558,12 @@ async fn dial_jump(spec: &JumpParams) -> Result<client::Handle<ClientHandler>, S
         forwards: Arc::new(std::sync::Mutex::new(HashMap::new())),
     };
 
-    let mut gate = client::connect(keepalive_config(), (spec.host.as_str(), spec.port), handler)
-        .await
-        .map_err(|e| match report.lock().ok().and_then(|mut slot| slot.take()) {
+    let mut gate = client::connect(keepalive_config(), (spec.host.as_str(), spec.port), handler).await.map_err(
+        |e| match report.lock().ok().and_then(|mut slot| slot.take()) {
             Some(found) => SshError::host_key(found),
             None => SshError::new("连不上跳板机，检查它的地址和端口", e),
-        })?;
+        },
+    )?;
 
     let secret = crate::creds::load(&spec.conn_id);
     let ok = if spec.auth_type == "key" {
@@ -580,8 +572,7 @@ async fn dial_jump(spec: &JumpParams) -> Result<client::Handle<ClientHandler>, S
             .as_deref()
             .filter(|p| !p.is_empty())
             .ok_or_else(|| SshError::plain("跳板机是密钥认证，但没填私钥路径"))?;
-        let key = load_secret_key(path, secret.as_deref())
-            .map_err(|e| SshError::new("跳板机的私钥读不了", e))?;
+        let key = load_secret_key(path, secret.as_deref()).map_err(|e| SshError::new("跳板机的私钥读不了", e))?;
         gate.authenticate_publickey(&spec.username, Arc::new(key))
             .await
             .map_err(|e| SshError::new("跳板机密钥认证出错", e))?
@@ -621,10 +612,11 @@ pub async fn ssh_answer(
     match advance(&mut handle, reply, secret.as_deref(), &mut used).await? {
         AuthStep::Done => finish(app, &state, handle, params, secret, forwards, jump).await,
         AuthStep::Ask(prompts) => {
-            state.pending.lock().await.insert(
-                session_id,
-                Pending { handle, params, secret, secret_used: used, forwards, jump },
-            );
+            state
+                .pending
+                .lock()
+                .await
+                .insert(session_id, Pending { handle, params, secret, secret_used: used, forwards, jump });
             Err(SshError::asks(prompts))
         }
     }
@@ -632,10 +624,7 @@ pub async fn ssh_answer(
 
 /// 用户在问题弹窗上点了取消：把寄存的半截连接丢掉
 #[tauri::command]
-pub async fn ssh_cancel_auth(
-    state: tauri::State<'_, SshState>,
-    session_id: String,
-) -> Result<(), String> {
+pub async fn ssh_cancel_auth(state: tauri::State<'_, SshState>, session_id: String) -> Result<(), String> {
     state.pending.lock().await.remove(&session_id);
     Ok(())
 }
@@ -653,8 +642,7 @@ async fn authenticate(
             .as_deref()
             .filter(|p| !p.is_empty())
             .ok_or_else(|| SshError::plain("请填写私钥文件路径"))?;
-        let key = load_secret_key(path, secret)
-            .map_err(|e| SshError::new("私钥读取失败，检查路径或密码短语", e))?;
+        let key = load_secret_key(path, secret).map_err(|e| SshError::new("私钥读取失败，检查路径或密码短语", e))?;
         let ok = handle
             .authenticate_publickey(&params.username, Arc::new(key))
             .await
@@ -716,10 +704,7 @@ async fn advance(
                 // 只有「就一个问题、还是遮起来输的」才敢拿密码去答 ——
                 // 那就是普通的密码问询。多问一句（2FA 验证码之类）一律交给用户，
                 // 拿密码去撞验证码框既答不对，还可能把账号撞锁了。
-                let auto = !*used
-                    && prompts.len() == 1
-                    && !prompts[0].echo
-                    && secret.is_some_and(|s| !s.is_empty());
+                let auto = !*used && prompts.len() == 1 && !prompts[0].echo && secret.is_some_and(|s| !s.is_empty());
 
                 if auto {
                     *used = true;
@@ -733,10 +718,7 @@ async fn advance(
                 return Ok(AuthStep::Ask(AuthPrompts {
                     name,
                     instructions,
-                    prompts: prompts
-                        .into_iter()
-                        .map(|p| AuthPrompt { prompt: p.prompt, echo: p.echo })
-                        .collect(),
+                    prompts: prompts.into_iter().map(|p| AuthPrompt { prompt: p.prompt, echo: p.echo }).collect(),
                 }));
             }
         }
@@ -755,45 +737,46 @@ async fn finish(
     forwards: Forwards,
     jump: Option<Arc<Mutex<client::Handle<ClientHandler>>>>,
 ) -> Result<(), SshError> {
+    if params.test_only.unwrap_or(false) && !params.sftp_only.unwrap_or(false) {
+        // 测试只验证 SSH 身份，不创建终端、不运行登录指令。
+        return Ok(());
+    }
     // 认证过了才存，省得把打错的密码记一辈子。
     // 只存密码 / 密码短语；一次性的验证码不进钥匙串。
     if params.remember {
         if let Some(secret) = secret.as_deref() {
-            crate::creds::save(&params.conn_id, secret);
+            crate::creds::save(&params.conn_id, secret)?;
         }
     }
 
     // 句柄进 Arc<Mutex>：终端用它开 shell 通道，SFTP 和隧道后续在同一条连接上开子通道
     let handle = Arc::new(Mutex::new(handle));
 
-    let channel = handle
-        .lock()
-        .await
-        .channel_open_session()
-        .await
-        .map_err(|e| SshError::new("打开会话失败", e))?;
-    channel
-        .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
-        .await
-        .map_err(|e| SshError::new("申请 PTY 失败", e))?;
-    // 要么起普通 shell，要么把 shell 换成 tmux / screen（断线不丢活儿）
-    match params.persist.as_deref() {
-        Some(kind) if kind == "tmux" || kind == "screen" => {
-            let name = safe_persist_name(params.persist_name.as_deref())
-                .ok_or_else(|| SshError::plain("持久会话的名字不合规矩，没往下发"))?;
-            channel
-                .exec(true, persist_command(kind, &name))
-                .await
-                .map_err(|e| SshError::new("启动持久会话失败", e))?;
+    let shell = if params.sftp_only.unwrap_or(false) {
+        None
+    } else {
+        let channel = handle.lock().await.channel_open_session().await.map_err(|e| SshError::new("打开会话失败", e))?;
+        channel
+            .request_pty(false, "xterm-256color", 80, 24, 0, 0, &[])
+            .await
+            .map_err(|e| SshError::new("申请 PTY 失败", e))?;
+        // 要么起普通 shell，要么把 shell 换成 tmux / screen（断线不丢活儿）
+        match params.persist.as_deref() {
+            Some(kind) if kind == "tmux" || kind == "screen" => {
+                let name = safe_persist_name(params.persist_name.as_deref())
+                    .ok_or_else(|| SshError::plain("持久会话的名字不合规矩，没往下发"))?;
+                channel
+                    .exec(true, persist_command(kind, &name))
+                    .await
+                    .map_err(|e| SshError::new("启动持久会话失败", e))?;
+            }
+            _ => {
+                channel.request_shell(true).await.map_err(|e| SshError::new("启动 shell 失败", e))?;
+            }
         }
-        _ => {
-            channel
-                .request_shell(true)
-                .await
-                .map_err(|e| SshError::new("启动 shell 失败", e))?;
-        }
-    }
 
+        Some(channel)
+    };
     let (tx, mut rx) = mpsc::unbounded_channel::<Cmd>();
     let encoding = Arc::new(std::sync::Mutex::new(crate::encoding::resolve(params.encoding.as_deref())));
     let log: LogSink = Arc::new(std::sync::Mutex::new(None));
@@ -807,9 +790,32 @@ async fn finish(
     let sid = params.session_id.clone();
     let sessions_ref = state.sessions.clone();
 
+    let Some(channel) = shell else {
+        let files = app.state::<crate::sftp::SftpState>();
+        if let Err(e) = crate::sftp::session_of(&files, state, &sid).await {
+            sessions_ref.lock().await.remove(&sid);
+            crate::sftp::drop_session(&app, &sid).await;
+            return Err(e);
+        }
+        tauri::async_runtime::spawn(async move {
+            let mut tick = tokio::time::interval(std::time::Duration::from_secs(2));
+            let reason = loop {
+                tokio::select! {
+                    _=tick.tick()=>if handle.lock().await.is_closed(){break "network"},
+                    cmd=rx.recv()=>if matches!(cmd,None|Some(Cmd::Close)){break "manual"}
+                }
+            };
+            sessions_ref.lock().await.remove(&sid);
+            crate::sftp::drop_session(&app, &sid).await;
+            let _ = app.emit(&close_event, reason);
+        });
+        return Ok(());
+    };
+
     // 会话任务：独占 channel，一边收服务器输出、一边执行前端指令
     tauri::async_runtime::spawn(async move {
         let mut channel = channel;
+        let mut reason = "network";
         // 服务器输出按会话编码解码后再送前端。
         // 解码器是有状态的：一个汉字可能被拆在两个网络包里，
         // 每块新建一个解码器就会在包边界上吐问号。
@@ -847,18 +853,20 @@ async fn finish(
                         tee(&text);
                         let _ = app.emit(&data_event, text);
                     }
-                    Some(ChannelMsg::Eof) | Some(ChannelMsg::Close) | None => break,
+                    Some(ChannelMsg::ExitStatus{..}|ChannelMsg::ExitSignal{..})=>reason="exit",
+                    Some(ChannelMsg::Eof|ChannelMsg::Close) => {reason="exit";break},
+                    None=>break,
                     _ => {}
                 },
                 cmd = rx.recv() => match cmd {
                     Some(Cmd::Write(bytes)) => { let _ = channel.data(&bytes[..]).await; }
                     Some(Cmd::Resize { cols, rows }) => { let _ = channel.window_change(cols, rows, 0, 0).await; }
-                    Some(Cmd::Close) | None => break,
+                    Some(Cmd::Close) | None => {reason="manual";break},
                 }
             }
         }
         let _ = channel.close().await;
-        let _ = app.emit(&close_event, ());
+        let _ = app.emit(&close_event, reason);
         sessions_ref.lock().await.remove(&sid);
         // 连接没了，挂在上面的 SFTP 子会话一并丢掉
         crate::sftp::drop_session(&app, &sid).await;
@@ -869,11 +877,7 @@ async fn finish(
 
 /// 用户输入 → 服务器（按会话编码转成字节，GBK 的机器上打中文才不会变成乱码）
 #[tauri::command]
-pub async fn ssh_write(
-    state: tauri::State<'_, SshState>,
-    session_id: String,
-    data: String,
-) -> Result<(), String> {
+pub async fn ssh_write(state: tauri::State<'_, SshState>, session_id: String, data: String) -> Result<(), String> {
     let (tx, encoding) = {
         let map = state.sessions.lock().await;
         let session = map.get(&session_id).ok_or("会话不存在")?;
@@ -965,11 +969,7 @@ pub async fn ssh_resize(
 
 /// 关闭会话
 #[tauri::command]
-pub async fn ssh_close(
-    app: AppHandle,
-    state: tauri::State<'_, SshState>,
-    session_id: String,
-) -> Result<(), String> {
+pub async fn ssh_close(app: AppHandle, state: tauri::State<'_, SshState>, session_id: String) -> Result<(), String> {
     if let Some(session) = state.sessions.lock().await.remove(&session_id) {
         let _ = session.tx.send(Cmd::Close);
     }

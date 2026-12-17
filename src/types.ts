@@ -2,6 +2,8 @@ export type Protocol = "ssh" | "sftp" | "ftp";
 export type AuthType = "password" | "key";
 
 export interface Connection {
+  environment?: "production" | "test";
+  credentialKey?: string;
   id: string;
   name: string;
   protocol: Protocol;
@@ -106,11 +108,13 @@ export interface Wake {
 }
 
 /** 工作区标签页 */
+export type Library = "connections" | "files" | "stats" | "databases" | "notes" | "snippets";
 export type Tab =
+  | { id: string; kind: "library"; page: Library }
   /** 一台服务器一个标签，终端 / 文件 / 隧道 / 配置都在里面；同一台可以开多个 */
   | { id: string; kind: "session"; connId: string; initialMode?: SessionMode; autoConnect?: boolean }
   /** 只用于「新建连接」，存下来就变成会话标签 */
-  | { id: string; kind: "conn"; connId: null }
+  | { id: string; kind: "conn"; connId: null; template?: Connection }
   | { id: string; kind: "settings" }
   | { id: string; kind: "note"; noteId: string }
   /** 内置编辑器：远程文件靠 sourceTabId 找到那条还活着的会话 */
@@ -130,6 +134,8 @@ export type Tab =
 export type DbKind = "mysql" | "postgres" | "redis";
 
 export interface DbConn {
+  sshId?: string;
+  credentialKey?: string;
   id: string;
   kind: DbKind;
   name: string;

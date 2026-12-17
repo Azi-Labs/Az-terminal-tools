@@ -1,15 +1,17 @@
+import { environment } from "../profile";
+import { Inspector } from "./Inspector";
+import { identity, storageError } from "../store";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { prepare, onEnd, release } from "../streams";
+import { busy } from "../jobs";
 import { save } from "@tauri-apps/plugin-dialog";
 import { Terminal } from "../components/Terminal";
 import { SftpPanel } from "./SftpPanel";
 import { ConnectionPage } from "./ConnectionPage";
 import { StatsPanel } from "./StatsPanel";
 import { TunnelPanel } from "./TunnelPanel";
-import {
-  IconCheck, IconFiles, IconGauge, IconKey, IconLink, IconLock, IconSettings, IconTerminal, IconX,
-} from "../components/icons";
+import { IconCheck, IconFiles, IconGauge, IconKey, IconLink, IconLock, IconSettings, IconTerminal, IconX } from "../components/icons";
 import { Dialog } from "../components/Dialog";
 import type { MenuEntry } from "../components/ContextMenu";
 import { PAGE_SHORTCUTS } from "../shortcuts";
@@ -20,6 +22,9 @@ import { DEFAULT_ENCODING, ENCODINGS, persistNameOf, type Connection, type Tunne
 type Mode = "term" | "files" | "stats" | "config" | "tunnel";
 
 interface SessionViewProps {
+  tabId: string;
+  hosts: Connection[];
+  selectHost: (c: Connection, mode: Mode) => void;
   conn: Connection;
   /**
    * 有没有焦点。分屏时两块都在屏幕上，但只有一块是「当前」——
@@ -108,6 +113,9 @@ type Phase =
  * 密码本身存在系统钥匙串里，前端拿不到，只知道「存过没有」。
  */
 export function SessionView({
+  tabId,
+  hosts,
+  selectHost,
   conn,
   active,
   visible,
@@ -136,24 +144,31 @@ export function SessionView({
   onConfigDirty,
   appMenu,
 }: SessionViewProps) {
+  const [inspect, showInspect] = useState(true);
+  const [historyId, setHistoryId] = useState("");
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const stream = useRef("");
+  const hasLoggedIn = useRef(false);
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const phaseRef = useRef(phase);
   phaseRef.current = phase;
   const mounted = useRef(true);
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
   // 刚在配置页填过密码就接过来（只在内存里传，见 secrets.ts）：
   // 用 useState 的惰性初始化取，第一次 render 就到位，下面的自动连能直接用上
   const [seed] = useState(() => takeSecret(conn.id));
   const tellMode = useRef(onMode);
   tellMode.current = onMode;
-  const [password, setPassword] = useState(conn.authType === "key" ? "" : seed?.secret ?? "");
-  const [passphrase, setPassphrase] = useState(conn.authType === "key" ? seed?.secret ?? "" : "");
+  const [password, setPassword] = useState(conn.authType === "key" ? "" : (seed?.secret ?? ""));
+  const [passphrase, setPassphrase] = useState(conn.authType === "key" ? (seed?.secret ?? "") : "");
   const [saved, setSaved] = useState(false);
   const [remember, setRemember] = useState(seed?.remember ?? true);
-  const [mode, setMode] = useState<Mode>(initialMode);
+  const [mode, setMode] = useState<Mode>(conn.protocol === "sftp" && initialMode !== "config" ? "files" : initialMode);
   /** 这条会话此刻用的编码（可以连着改，不用重连） */
   const [encoding, setEncoding] = useState(conn.encoding || DEFAULT_ENCODING);
   // 文件面板懒挂载，挂了就留着，切回来目录还在原处
@@ -191,58 +206,69 @@ export function SessionView({
   };
 
   /** 连上了：收拾输入框、挂上会话 */
-  const settle = useCallback((sessionId: string) => {
-    const tried = attempt.current;
-    attempt.current = null;
-    // 连上的时候标签已经关了（连接慢、用户等不及）：这条会话没人要，直接收掉
-    if (!mounted.current) {
-      invoke("ssh_close", { sessionId }).catch(() => {});
-      return;
-    }
-    if (tried && !tried.silent && remember && tried.typed) setSaved(true);
-    // 上次手动断开的标记到这儿一定过期了：close 事件有可能晚于监听卸掉才到，
-    // 标记留着的话下一次真掉线会被当成"用户自己点的"吞掉
-    byHand.current = false;
-    setAskHost(null);
-    setAskAuth(null);
-    setPassword("");
-    setPassphrase("");
-    setPhase({ kind: "open", sessionId });
-    notify.current(sessionId);
-    // 落在文件页（或 SFTP 协议的连接）就直接把文件面板挂上
-    setMode((current) => {
-      const next = conn.protocol === "sftp" && current === "term" ? "files" : current;
-      if (next === "files") setFilesMounted(true);
-      return next;
-    });
+  const settle = useCallback(
+    (sessionId: string) => {
+      const tried = attempt.current;
+      if (!tried || tried.sessionId !== sessionId) {
+        release(sessionId);
+        void invoke("ssh_close", { sessionId }).catch(() => {});
+        return;
+      }
+      attempt.current = null;
+      // 连上的时候标签已经关了（连接慢、用户等不及）：这条会话没人要，直接收掉
+      if (!mounted.current) {
+        invoke("ssh_close", { sessionId }).catch(() => {});
+        return;
+      }
+      phaseRef.current = { kind: "open", sessionId };
+      setHistoryId(sessionId);
+      setHistoryOpen(false);
+      if (tried && !tried.silent && remember && tried.typed) setSaved(true);
+      // 上次手动断开的标记到这儿一定过期了：close 事件有可能晚于监听卸掉才到，
+      // 标记留着的话下一次真掉线会被当成"用户自己点的"吞掉
+      byHand.current = false;
+      setAskHost(null);
+      setAskAuth(null);
+      setPassword("");
+      setPassphrase("");
+      setPhase({ kind: "open", sessionId });
+      notify.current(sessionId);
+      // 落在文件页（或 SFTP 协议的连接）就直接把文件面板挂上
+      setMode((current) => {
+        const next = conn.protocol === "sftp" && current === "term" ? "files" : current;
+        if (next === "files") setFilesMounted(true);
+        return next;
+      });
 
-    // 「登录后执行」：走 ssh_write 当成用户自己敲的，命令和回显都留在终端里，
-    // 编码转换也跟着这条会话走（GBK 的机器上照样能敲中文路径）。
-    // 缓一下再敲 —— 登录 banner 和第一个提示符还在路上，抢在前头会跟 motd 挤成一行。
-    const script = (conn.initCommand ?? "").trim();
-    if (script) {
-      dropKickoff();
-      kickoff.current = window.setTimeout(() => {
-        kickoff.current = null;
-        const data = `${script.replace(/\r\n?/g, "\n").replace(/\n+$/, "")}\n`;
-        void invoke("ssh_write", { sessionId, data }).catch(() => {});
-      }, 400);
-    }
-  }, [conn.protocol, conn.initCommand, remember]);
+      // 「登录后执行」：走 ssh_write 当成用户自己敲的，命令和回显都留在终端里，
+      // 编码转换也跟着这条会话走（GBK 的机器上照样能敲中文路径）。
+      // 缓一下再敲 —— 登录 banner 和第一个提示符还在路上，抢在前头会跟 motd 挤成一行。
+      const script = (conn.initCommand ?? "").trim();
+      const runInit = !hasLoggedIn.current || !tried?.silent;
+      hasLoggedIn.current = true;
+      if (script && runInit && conn.protocol === "ssh") {
+        dropKickoff();
+        kickoff.current = window.setTimeout(() => {
+          kickoff.current = null;
+          const data = `${script.replace(/\r\n?/g, "\n").replace(/\n+$/, "")}\n`;
+          void invoke("ssh_write", { sessionId, data }).catch(() => {});
+        }, 400);
+      }
+    },
+    [conn.protocol, conn.initCommand, remember],
+  );
 
   /** 认证失败 / 断在半路：统一在这儿分流成「问指纹」「问验证码」「报错」 */
   const stumble = useCallback((e: unknown) => {
     // Rust 侧返回结构化错误 {message, detail, hostKey?, auth?}
-    const err: SshError =
-      e && typeof e === "object" && "message" in e
-        ? (e as SshError)
-        : { message: "连接失败", detail: String(e) };
+    const err: SshError = e && typeof e === "object" && "message" in e ? (e as SshError) : { message: "连接失败", detail: String(e) };
     // 服务器还要问几句（2FA 验证码、过期密码）：把问题原样摆出来
     if (err.auth) {
       setAskAuth(err.auth);
       setPhase({ kind: "asking" });
       return;
     }
+    if (attempt.current) release(attempt.current.sessionId);
     attempt.current = null;
     // 不是在问验证码了，旧的问题卡片得撤掉，不然错误被它盖住、界面像卡死
     setAskAuth(null);
@@ -251,88 +277,109 @@ export function SessionView({
     setPhase({ kind: "error", err });
   }, []);
 
-  const connect = useCallback(async (silent = false, trustHost = false) => {
-    if (conn.protocol === "ftp") return;
-    // 已经在连或已经连上就别再来一条：密码框连按两下 Enter、倒计时归零撞上手动点击，
-    // 都会走到这儿，第二条会话没人管，会一直挂在引擎里
-    const live = phaseRef.current.kind;
-    if (live === "connecting" || live === "open") return;
-    if (isKey && !conn.keyPath) {
-      setPhase({ kind: "error", err: { message: "这个连接没有配置私钥路径，去「配置」页补上" } });
-      return;
-    }
-    // 配了跳板机却找不到那条连接（多半是被删了）：宁可停下，也不能闷声直连 ——
-    // 本来就是因为直连不通（或者不该直连）才配的跳板
-    if (conn.jumpId && !jump) {
-      setPhase({
-        kind: "error",
-        err: { message: "这条连接配的跳板机不见了", detail: "那条连接可能已经删掉。去「配置」页重新指一台，或者改成直连。" },
-      });
-      return;
-    }
-    const typed = isKey ? passphrase : password;
-    const sessionId = `${conn.id}-${Date.now()}`;
-    attempt.current = { sessionId, typed, silent };
-    setPhase({ kind: "connecting" });
-    try {
-      await invoke("ssh_connect", {
-        params: {
-          sessionId,
-          connId: conn.id,
-          host: conn.host,
-          port: conn.port,
-          username: conn.username,
-          authType: conn.authType,
-          password: isKey ? null : password || null,
-          keyPath: isKey ? conn.keyPath : null,
-          passphrase: isKey && passphrase ? passphrase : null,
-          // 自动连的时候没有新凭据可记，别去动钥匙串
-          remember: !silent && remember && typed !== "",
-          trustHost,
-          // 用户核对过的就是这一串；引擎拿它跟服务器这次给的钥匙比对，
-          // 对不上照样拦下来 —— 不然「点信任」等于对任意钥匙放行
-          trustFingerprint: trustHost ? askHost?.fingerprint ?? null : null,
-          hostPolicy,
-          encoding,
-          // 断线重连要接回同一个持久会话，所以名字必须是这条连接固定的那个
-          persist: conn.persist ?? null,
-          persistName: conn.persist ? persistNameOf(conn.id) : null,
-          // 配了跳板机就把那条连接的信息带上；它的密码从钥匙串里取，不在这儿传
-          jump: jump
-            ? {
-                connId: jump.id,
-                host: jump.host,
-                port: jump.port,
-                username: jump.username,
-                authType: jump.authType,
-                keyPath: jump.keyPath ?? null,
-                hostPolicy,
-              }
-            : null,
-        },
-      });
-      settle(sessionId);
-    } catch (e) {
-      stumble(e);
-    }
-  }, [conn, isKey, password, passphrase, remember, hostPolicy, encoding, jump, askHost, settle, stumble]);
+  const connect = useCallback(
+    async (silent = false, trustHost = false) => {
+      if (conn.protocol === "ftp") return;
+      // 已经在连或已经连上就别再来一条：密码框连按两下 Enter、倒计时归零撞上手动点击，
+      // 都会走到这儿，第二条会话没人管，会一直挂在引擎里
+      const live = phaseRef.current.kind;
+      if (attempt.current || live === "connecting" || live === "open") return;
+      if (isKey && !conn.keyPath) {
+        setPhase({ kind: "error", err: { message: "这个连接没有配置私钥路径，去「配置」页补上" } });
+        return;
+      }
+      // 配了跳板机却找不到那条连接（多半是被删了）：宁可停下，也不能闷声直连 ——
+      // 本来就是因为直连不通（或者不该直连）才配的跳板
+      if (conn.jumpId && !jump) {
+        setPhase({
+          kind: "error",
+          err: { message: "这条连接配的跳板机不见了", detail: "那条连接可能已经删掉。去「配置」页重新指一台，或者改成直连。" },
+        });
+        return;
+      }
+      const typed = isKey ? passphrase : password;
+      const sessionId = crypto.randomUUID();
+      if (stream.current) release(stream.current);
+      stream.current = sessionId;
+      phaseRef.current = { kind: "connecting" };
+      attempt.current = { sessionId, typed, silent };
+      setHistoryOpen(false);
+      setPhase({ kind: "connecting" });
+      try {
+        await prepare(sessionId, "ssh");
+        await invoke("ssh_connect", {
+          params: {
+            sessionId,
+            connId: conn.credentialKey ?? conn.id,
+            sftpOnly: conn.protocol === "sftp",
+            host: conn.host,
+            port: conn.port,
+            username: conn.username,
+            authType: conn.authType,
+            password: isKey ? null : password || null,
+            keyPath: isKey ? conn.keyPath : null,
+            passphrase: isKey && passphrase ? passphrase : null,
+            // 自动连的时候没有新凭据可记，别去动钥匙串
+            remember: !silent && remember && typed !== "",
+            trustHost,
+            // 用户核对过的就是这一串；引擎拿它跟服务器这次给的钥匙比对，
+            // 对不上照样拦下来 —— 不然「点信任」等于对任意钥匙放行
+            trustFingerprint: trustHost ? (askHost?.fingerprint ?? null) : null,
+            hostPolicy,
+            encoding,
+            // 断线重连要接回同一个持久会话，所以名字必须是这条连接固定的那个
+            persist: conn.persist ?? null,
+            persistName: conn.persist ? persistNameOf(conn.id) : null,
+            // 配了跳板机就把那条连接的信息带上；它的密码从钥匙串里取，不在这儿传
+            jump: jump
+              ? {
+                  connId: jump.credentialKey ?? jump.id,
+                  host: jump.host,
+                  port: jump.port,
+                  username: jump.username,
+                  authType: jump.authType,
+                  keyPath: jump.keyPath ?? null,
+                  hostPolicy,
+                }
+              : null,
+          },
+        });
+        settle(sessionId);
+      } catch (e) {
+        if (mounted.current && attempt.current?.sessionId === sessionId) stumble(e);
+        else {
+          release(sessionId);
+          void invoke("ssh_cancel_auth", { sessionId }).catch(() => {});
+        }
+      }
+    },
+    [conn, isKey, password, passphrase, remember, hostPolicy, encoding, jump, askHost, settle, stumble],
+  );
 
   /** 把用户的回答送回引擎，接着往下认证 */
-  const answer = useCallback(async (answers: string[]) => {
-    const tried = attempt.current;
-    if (!tried) return;
-    setPhase({ kind: "connecting" });
-    try {
-      await invoke("ssh_answer", { sessionId: tried.sessionId, answers });
-      settle(tried.sessionId);
-    } catch (e) {
-      stumble(e);
-    }
-  }, [settle, stumble]);
+  const answer = useCallback(
+    async (answers: string[]) => {
+      const tried = attempt.current;
+      if (!tried) return;
+      setPhase({ kind: "connecting" });
+      try {
+        await invoke("ssh_answer", { sessionId: tried.sessionId, answers });
+        settle(tried.sessionId);
+      } catch (e) {
+        if (mounted.current && attempt.current?.sessionId === tried.sessionId) stumble(e);
+        else {
+          release(tried.sessionId);
+          void invoke("ssh_cancel_auth", { sessionId: tried.sessionId }).catch(() => {});
+        }
+      }
+    },
+    [settle, stumble],
+  );
 
   /** 不答了：让引擎把那条半截连接丢掉，别挂在内存里 */
   const dropAuth = useCallback(() => {
     const tried = attempt.current;
+    if (tried) release(tried.sessionId);
     if (tried) invoke("ssh_cancel_auth", { sessionId: tried.sessionId }).catch(() => {});
     attempt.current = null;
     setAskAuth(null);
@@ -343,33 +390,46 @@ export function SessionView({
   connectNow.current = connect;
 
   /** 用户自己点的连接：自动重连的倒计时作废，别一会儿又替他连一次 */
-  const connectByHand = useCallback((trustHost = false) => {
-    lastRetry.current = null;
-    setRetry(null);
-    void connect(false, trustHost);
-  }, [connect]);
+  const connectByHand = useCallback(
+    (trustHost = false) => {
+      lastRetry.current = null;
+      setRetry(null);
+      void connect(false, trustHost);
+    },
+    [connect],
+  );
 
   // 标签关掉时这条连接还开着、还在连、或还在答验证码：App 那边只认已登记的会话，
   // 半截的得自己收，否则引擎里会漏一条连接一直挂到退出。登录后自动执行的计时器也一并清掉
-  useEffect(() => () => {
-    const live = phaseRef.current;
-    if (live.kind === "open") invoke("ssh_close", { sessionId: live.sessionId }).catch(() => {});
-    if (attempt.current) invoke("ssh_cancel_auth", { sessionId: attempt.current.sessionId }).catch(() => {});
-    if (kickoff.current !== null) window.clearTimeout(kickoff.current);
-  }, []);
+  useEffect(
+    () => () => {
+      if (stream.current) release(stream.current);
+      const live = phaseRef.current;
+      if (live.kind === "open") invoke("ssh_close", { sessionId: live.sessionId }).catch(() => {});
+      if (attempt.current) invoke("ssh_cancel_auth", { sessionId: attempt.current.sessionId }).catch(() => {});
+      if (kickoff.current !== null) window.clearTimeout(kickoff.current);
+    },
+    [],
+  );
 
   // 开标签先问钥匙串：记过密码（或用密钥）且这次是奔着连来的，就直接连上
   const probed = useRef(false);
+  const targetRef = useRef("");
+  targetRef.current = identity(conn);
   useEffect(() => {
     if (conn.protocol === "ftp" || probed.current) return;
     probed.current = true;
-    invoke<boolean>("creds_has", { connId: conn.id })
+    const target = identity(conn);
+    invoke<boolean>("creds_has", { connId: conn.credentialKey ?? conn.id })
       .then((has) => {
-        if (!mounted.current) return;
+        if (!mounted.current || targetRef.current !== target) return;
         setSaved(has);
         if (!autoConnect) return;
         // 刚填的那条要走「非静默」：静默连是拿钥匙串里的旧凭据，不会记新密码
-        if (seed?.secret) { void connectNow.current(false); return; }
+        if (seed?.secret) {
+          void connectNow.current(false);
+          return;
+        }
         if (has || isKey) void connectNow.current(true);
       })
       .catch(() => {});
@@ -379,21 +439,22 @@ export function SessionView({
   const openSessionId = open ? phase.sessionId : null;
   useEffect(() => {
     if (!openSessionId) return;
-    let un: UnlistenFn | undefined;
-    let dead = false;
-    listen(`ssh://close/${openSessionId}`, () => {
+    return onEnd(openSessionId, (reason) => {
+      if (stream.current !== openSessionId) return;
+      dropKickoff();
       notify.current(null);
       setLogging(false);
-      // 用户自己点的断开不算「掉线」，别在这儿又给他接回去
-      if (byHand.current) { byHand.current = false; return; }
-      setPhase({ kind: "error", err: { message: "连接断了，再连一次？" } });
-      // 手上有凭据（记过密码或用密钥）才自动重连 —— 否则弹密码框更烦人
+      if (byHand.current || reason === "manual") return;
+      if (reason !== "network") {
+        lastRetry.current = null;
+        setRetry(null);
+        setPhase({ kind: "idle" });
+        setHistoryOpen(true);
+        return;
+      }
+      setPhase({ kind: "error", err: { message: "网络连接中断" } });
       if (retryOn.current && (isKey || savedRef.current)) setRetry({ left: RETRY_TIMES, seconds: 3 });
-    }).then((fn) => {
-      if (dead) fn();
-      else un = fn;
     });
-    return () => { dead = true; un?.(); };
   }, [openSessionId, isKey]);
 
   // —— 自动重连 ——
@@ -413,24 +474,33 @@ export function SessionView({
   // 重连又断了：还有次数就翻倍等着再来
   const lastRetry = useRef<number | null>(null);
   useEffect(() => {
-    if (phase.kind === "open") { lastRetry.current = null; return; }
+    if (phase.kind === "open") {
+      lastRetry.current = null;
+      return;
+    }
     if (phase.kind !== "error" || retry) return;
     const left = lastRetry.current;
-    if (left === null || left <= 1) return;
+    if (left === null || left <= 1 || !retryOn.current || askHost) return;
     lastRetry.current = null;
-    setRetry({ left: left - 1, seconds: Math.min(24, (RETRY_TIMES - left + 2) * 3) });
+    setRetry({ left: left - 1, seconds: Math.min(24, 3 * 2 ** (RETRY_TIMES - left + 1)) });
   }, [phase, retry]);
-  useEffect(() => { if (retry) lastRetry.current = retry.left; }, [retry]);
+  useEffect(() => {
+    if (retry) lastRetry.current = retry.left;
+  }, [retry]);
 
   // —— 空闲自动断开 ——
   const lastActive = useRef(Date.now());
-  const touch = useCallback(() => { lastActive.current = Date.now(); }, []);
+  const touch = useCallback(() => {
+    lastActive.current = Date.now();
+  }, []);
 
   useEffect(() => {
     if (!openSessionId || idleMinutes <= 0) return;
     lastActive.current = Date.now();
     const timer = setInterval(() => {
       if (Date.now() - lastActive.current < idleMinutes * 60_000) return;
+      if (busy(tabId)) return;
+      byHand.current = true;
       invoke("ssh_close", { sessionId: openSessionId }).catch(() => {});
       notify.current(null);
       setPhase({ kind: "napped" });
@@ -453,7 +523,7 @@ export function SessionView({
     const seq = wake?.seq ?? 0;
     if (seq === wokeAt.current) return;
     wokeAt.current = seq;
-    const next = wake?.mode ?? "term";
+    const next = conn.protocol === "sftp" && wake?.mode !== "config" ? "files" : (wake?.mode ?? "term");
     setMode(next);
     const live = phaseRef.current.kind;
     if (next === "files" && live === "open") setFilesMounted(true);
@@ -463,9 +533,9 @@ export function SessionView({
     // 手上没凭据就别去撞一次认证，停在密码框那儿等用户输。
     // 钥匙串那一问可能还没回来（开标签和这次点击就隔了一次双击的功夫），所以再问一次。
     if (!isKey && !savedRef.current && typedNow === "") {
-      void invoke<boolean>("creds_has", { connId: conn.id })
+      void invoke<boolean>("creds_has", { connId: conn.credentialKey ?? conn.id })
         .then((has) => {
-          if (!mounted.current || !has) return;
+          if (!mounted.current || !has || targetRef.current !== identity(conn)) return;
           setSaved(true);
           if (phaseRef.current.kind !== "open" && phaseRef.current.kind !== "connecting") void connectNow.current(true);
         })
@@ -476,9 +546,15 @@ export function SessionView({
   }, [wake, conn.protocol, isKey, password, passphrase]);
 
   // 停在哪一页要往上报一声，「记住上次的标签」才不是只记住服务器
-  useEffect(() => { tellMode.current?.(mode); }, [mode]);
+  useEffect(() => {
+    tellMode.current?.(mode);
+  }, [mode]);
 
   const disconnect = async () => {
+    if (busy(tabId)) {
+      storageError("传输仍在进行，请等待完成或取消后再断开");
+      return;
+    }
     // 标一下：接下来那个 close 事件是我自己弄的，别触发自动重连
     byHand.current = true;
     dropKickoff();
@@ -490,26 +566,34 @@ export function SessionView({
     attempt.current = null;
     setAskAuth(null);
     notify.current(null);
-    setFilesMounted(false);
-    setMode((current) => (current === "files" ? "term" : current));
+    if (conn.protocol === "sftp") setMode("files");
     setPhase({ kind: "idle" });
   };
 
   const forget = async () => {
-    await invoke("creds_forget", { connId: conn.id }).catch(() => {});
+    try {
+      await invoke("creds_forget", { connId: conn.credentialKey ?? conn.id });
+    } catch {
+      storageError("系统钥匙串清理失败");
+      return;
+    }
     setSaved(false);
   };
 
   /** 配置页里填了密码：直接落进这张连接卡，不再另外弹一个框问一遍 */
-  const takeTyped = useCallback((secret: string, keep: boolean) => {
-    if (conn.authType === "key") setPassphrase(secret); else setPassword(secret);
+  const takeTyped = useCallback((secret: string, keep: boolean, method: Connection["authType"]) => {
+    setPassphrase(method === "key" ? secret : "");
+    setPassword(method === "key" ? "" : secret);
     setRemember(keep);
-  }, [conn.authType]);
+  }, []);
 
   /** 文件页可以单独进：没连就顺手连上，连上直接落在文件面板 */
   const goFiles = () => {
     setMode("files");
-    if (open) { setFilesMounted(true); return; }
+    if (open) {
+      setFilesMounted(true);
+      return;
+    }
     if (!connecting && conn.protocol !== "ftp" && (isKey || saved)) void connect(true);
   };
 
@@ -599,12 +683,52 @@ export function SessionView({
     <div className="session">
       <div className="session-bar">
         <span className={`status-dot ${open ? "live" : "down"}`} title={open ? "连着" : "没连上"} />
-        <b>{conn.name}</b>
-        <span className="session-meta">{conn.username}@{conn.host}</span>
+        {mode === "files" || mode === "stats" ? (
+          <select
+            className="enc-pick"
+            aria-label="选择主机"
+            value={conn.id}
+            onChange={(e) => {
+              const host = hosts.find((c) => c.id === e.target.value);
+              if (host) selectHost(host, mode);
+            }}
+          >
+            {hosts
+              .filter((c) => c.protocol === "ssh" || (mode === "files" && c.protocol === "sftp"))
+              .map((c) => (
+                <option value={c.id} key={c.id}>
+                  {c.name}
+                </option>
+              ))}
+          </select>
+        ) : (
+          <b>{conn.name}</b>
+        )}
+        {environment(conn) && <small className={environment(conn) === "生产" ? "prod-label" : ""}>{environment(conn)}</small>}
+        <span className="session-meta">
+          {conn.username}@{conn.host}:{conn.port}
+        </span>
+        {!open && historyId && conn.protocol === "ssh" && (
+          <button
+            className="btn-ghost sm"
+            onClick={() => {
+              setMode("term");
+              setHistoryOpen((v) => !v);
+            }}
+          >
+            {historyOpen ? "返回连接" : "查看上次输出"}
+          </button>
+        )}
 
-        <div className="seg mini">
-          <button type="button" title={`终端 · ${PAGE_SHORTCUTS.term}`} className={mode === "term" ? "on" : ""} onClick={() => setMode("term")}>
-            <IconTerminal size={13} />终端
+        <div className={"seg mini " + (conn.protocol === "sftp" ? "files-only" : "")}>
+          <button
+            type="button"
+            title={`终端 · ${PAGE_SHORTCUTS.term}`}
+            className={mode === "term" ? "on" : ""}
+            onClick={() => setMode("term")}
+          >
+            <IconTerminal size={13} />
+            终端
           </button>
           <button
             type="button"
@@ -612,7 +736,8 @@ export function SessionView({
             className={mode === "files" ? "on" : ""}
             onClick={goFiles}
           >
-            <IconFiles size={13} />文件
+            <IconFiles size={13} />
+            文件
           </button>
           <button
             type="button"
@@ -620,7 +745,8 @@ export function SessionView({
             className={mode === "stats" ? "on" : ""}
             onClick={() => setMode("stats")}
           >
-            <IconGauge size={13} />状态
+            <IconGauge size={13} />
+            状态
           </button>
           <button
             type="button"
@@ -628,16 +754,28 @@ export function SessionView({
             className={mode === "tunnel" ? "on" : ""}
             onClick={() => setMode("tunnel")}
           >
-            <IconLink size={13} />隧道
+            <IconLink size={13} />
+            隧道
             {(conn.tunnels?.length ?? 0) > 0 && <i className="seg-badge">{conn.tunnels?.length}</i>}
           </button>
-          <button type="button" title={`这条连接的配置 · ${PAGE_SHORTCUTS.config}`} className={mode === "config" ? "on" : ""} onClick={() => setMode("config")}>
-            <IconSettings size={13} />配置
+          <button
+            type="button"
+            title={`这条连接的配置 · ${PAGE_SHORTCUTS.config}`}
+            className={mode === "config" ? "on" : ""}
+            onClick={() => setMode("config")}
+          >
+            <IconSettings size={13} />
+            配置
           </button>
         </div>
 
         <span className="foot-spacer" />
 
+        {open && conn.protocol === "ssh" && mode === "term" && (
+          <button className="btn-ghost sm inspect-control" onClick={() => showInspect((v) => !v)}>
+            {inspect ? "收起面板" : "展开面板"}
+          </button>
+        )}
         {/* 乱码是当场才看得出来的，所以换编码也得能当场换，不用断开重连 */}
         {open && (
           <select
@@ -648,12 +786,14 @@ export function SessionView({
             onChange={(e) => void switchEncoding(e.target.value)}
           >
             {ENCODINGS.map((one) => (
-              <option key={one.value} value={one.value}>{one.label}</option>
+              <option key={one.value} value={one.value}>
+                {one.label}
+              </option>
             ))}
           </select>
         )}
 
-        {open && (
+        {open && mode === "term" && conn.protocol === "ssh" && (
           <button
             className={`sync-btn ${inSync ? "on" : ""} ${casting ? "live" : ""}`}
             type="button"
@@ -670,7 +810,7 @@ export function SessionView({
           </button>
         )}
 
-        {open && (
+        {open && mode === "term" && conn.protocol === "ssh" && (
           <button
             className={`log-btn ${logging ? "on" : ""}`}
             type="button"
@@ -691,7 +831,10 @@ export function SessionView({
             className="btn-primary sm"
             type="button"
             disabled={connecting || !canConnect || conn.protocol === "ftp" || !!askAuth}
-            onClick={() => { if (mode === "config") setMode("term"); connectByHand(); }}
+            onClick={() => {
+              if (mode === "config") setMode("term");
+              connectByHand();
+            }}
             title={canConnect ? "连上去" : "先在下面填一次密码"}
           >
             {connecting ? "连接中……" : "连接"}
@@ -700,18 +843,21 @@ export function SessionView({
       </div>
 
       <div className="session-body" onMouseDown={touch}>
-        {open && (
-          <div className="session-pane" style={{ display: mode === "term" ? "flex" : "none" }}>
+        {historyId && conn.protocol === "ssh" && (
+          <div className="session-pane" style={{ display: (open || historyOpen) && mode === "term" ? "flex" : "none" }}>
             {/* 广播开着的时候给一条显眼的横幅：往十台生产机同时敲 rm 是真会发生的事，
                 这个状态绝不能只靠一个小按钮的高亮来提示 */}
             {casting && (
               <div className="sync-banner">
                 你敲的每一个字会同时发给 <b>{syncCount}</b> 台机器
-                <button type="button" onClick={onToggleSync}>把这台退出去</button>
+                <button type="button" onClick={onToggleSync}>
+                  把这台退出去
+                </button>
               </div>
             )}
             <Terminal
-              sessionId={phase.sessionId}
+              sessionId={historyId}
+              readOnly={!open}
               scheme={termScheme}
               variant={termVariant}
               fontSize={termFontSize}
@@ -723,25 +869,36 @@ export function SessionView({
           </div>
         )}
 
+        {open && visible && mode === "term" && inspect && conn.protocol === "ssh" && (
+          <Inspector
+            key={phase.sessionId}
+            conn={conn}
+            sessionId={phase.sessionId}
+            edit={(path) => onEditFile("remote", path)}
+            open={(page) => (page === "files" ? goFiles() : setMode(page))}
+          />
+        )}
         {/* 没连上时，终端页和文件页都摆同一张连接卡（配置页照常能看） */}
-        <div className="session-pane" style={{ display: !open && mode !== "config" ? "flex" : "none" }}>
+        <div
+          className="session-pane"
+          style={{
+            display: !open && !(historyOpen && mode === "term" && conn.protocol === "ssh") && mode !== "config" ? "flex" : "none",
+          }}
+        >
           {phase.kind === "napped" ? (
             <div className="connect-panel">
               <div className="connect-card nap-card">
                 <h2>闲了 {idleMinutes} 分钟，连接先睡了</h2>
                 <p className="dim">切回这个标签会自己接上；现在也能直接叫醒。</p>
-                <button className="btn-primary" type="button" onClick={() => connect(true)}>叫醒它</button>
+                <button className="btn-primary" type="button" onClick={() => connect(true)}>
+                  叫醒它
+                </button>
               </div>
             </div>
           ) : (
             <div className="connect-panel">
               {askAuth ? (
-                <AuthAsk
-                  ask={askAuth}
-                  busy={connecting}
-                  onSubmit={answer}
-                  onCancel={dropAuth}
-                />
+                <AuthAsk ask={askAuth} busy={connecting} onSubmit={answer} onCancel={dropAuth} />
               ) : askHost ? (
                 <div className={`connect-card host-key ${askHost.kind === "changed" ? "danger" : ""}`}>
                   <h2>{askHost.kind === "changed" ? "这台的指纹变了" : "第一次连这台"}</h2>
@@ -751,7 +908,9 @@ export function SessionView({
                       : "核对一下指纹，对得上再信任。信任后会写进 ~/.ssh/known_hosts，跟系统 ssh 共用一份。"}
                   </p>
                   <div className="fp-box">
-                    <span>{conn.host}:{conn.port}</span>
+                    <span>
+                      {conn.host}:{conn.port}
+                    </span>
                     <b>{askHost.fingerprint}</b>
                     <small>{askHost.algo}</small>
                   </div>
@@ -763,100 +922,123 @@ export function SessionView({
                     >
                       {askHost.kind === "changed" ? "我确认过，更新指纹" : "信任并连接"}
                     </button>
-                    <button className="btn-ghost" type="button" onClick={() => setAskHost(null)}>先不连</button>
+                    <button className="btn-ghost" type="button" onClick={() => setAskHost(null)}>
+                      先不连
+                    </button>
                   </div>
                 </div>
               ) : (
-              <div className="connect-card">
-                {conn.protocol === "ftp" ? (
-                  <p className="dim">FTP 还没接上，先用 SFTP。</p>
-                ) : (
-                  <>
-                    {/* 卡片自己说清楚要连谁，光一个密码框看不出是哪台 */}
-                    <div className="connect-head">
-                      <h2>{conn.name || conn.host}</h2>
-                      <span>{conn.username}@{conn.host}:{conn.port}</span>
-                    </div>
-
-                    {isKey && (
-                      <div className="key-row">
-                        <IconKey size={15} />
-                        <span className="key-path" title={conn.keyPath}>{conn.keyPath || "未配置私钥路径"}</span>
+                <div className="connect-card">
+                  {conn.protocol === "ftp" ? (
+                    <p className="dim">FTP 还没接上，先用 SFTP。</p>
+                  ) : (
+                    <>
+                      {/* 卡片自己说清楚要连谁，光一个密码框看不出是哪台 */}
+                      <div className="connect-head">
+                        <h2>{conn.name || conn.host}</h2>
+                        <span>
+                          {conn.username}@{conn.host}:{conn.port}
+                        </span>
                       </div>
-                    )}
 
-                    {/* 钥匙串里有、手上又没现填的，就不摆输入框了 */}
-                    {saved && !typed ? (
-                      <div className="saved-row">
-                        <IconCheck size={15} />
-                        <span>已记住{isKey ? "密码短语" : "密码"}，点连接就走</span>
-                        <button type="button" onClick={forget} title="从系统钥匙串里删掉">忘掉</button>
-                      </div>
-                    ) : isKey ? (
-                      <label className="field">
-                        <span>密码短语（私钥没设就留空）</span>
-                        <div className="pw-input">
-                          <IconLock size={15} />
-                          <input
-                            type="password"
-                            value={passphrase}
-                            placeholder="多数私钥无需密码短语"
-                            onChange={(e) => setPassphrase(e.target.value)}
-                            onKeyDown={(e) => e.key === "Enter" && connectByHand()}
-                          />
+                      {isKey && (
+                        <div className="key-row">
+                          <IconKey size={15} />
+                          <span className="key-path" title={conn.keyPath}>
+                            {conn.keyPath || "未配置私钥路径"}
+                          </span>
                         </div>
-                      </label>
-                    ) : (
-                      <label className="field">
-                        <span>密码</span>
-                        <div className="pw-input">
-                          <IconLock size={15} />
-                          <input
-                            type="password"
-                            value={password}
-                            autoFocus={active}
-                            placeholder="输一次，勾上记住就不用再输"
-                            onChange={(e) => setPassword(e.target.value)}
-                            onKeyDown={(e) => e.key === "Enter" && connectByHand()}
-                          />
+                      )}
+
+                      {/* 钥匙串里有、手上又没现填的，就不摆输入框了 */}
+                      {saved && !typed ? (
+                        <div className="saved-row">
+                          <IconCheck size={15} />
+                          <span>已记住{isKey ? "密码短语" : "密码"}，点连接就走</span>
+                          <button type="button" onClick={forget} title="从系统钥匙串里删掉">
+                            忘掉
+                          </button>
                         </div>
-                      </label>
-                    )}
+                      ) : isKey ? (
+                        <label className="field">
+                          <span>密码短语（私钥没设就留空）</span>
+                          <div className="pw-input">
+                            <IconLock size={15} />
+                            <input
+                              type="password"
+                              value={passphrase}
+                              placeholder="多数私钥无需密码短语"
+                              onChange={(e) => setPassphrase(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && connectByHand()}
+                            />
+                          </div>
+                        </label>
+                      ) : (
+                        <label className="field">
+                          <span>密码</span>
+                          <div className="pw-input">
+                            <IconLock size={15} />
+                            <input
+                              type="password"
+                              value={password}
+                              autoFocus={active}
+                              placeholder="输一次，勾上记住就不用再输"
+                              onChange={(e) => setPassword(e.target.value)}
+                              onKeyDown={(e) => e.key === "Enter" && connectByHand()}
+                            />
+                          </div>
+                        </label>
+                      )}
 
-                    {(!saved || typed) && (
-                      <label className="check-row" title="存进系统钥匙串（Windows 凭据管理器 / macOS 钥匙串）">
-                        <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
-                        <span>连上之后记住{isKey ? "密码短语" : "密码"}，下次直接连</span>
-                      </label>
-                    )}
+                      {(!saved || typed) && (
+                        <label className="check-row" title="存进系统钥匙串（Windows 凭据管理器 / macOS 钥匙串）">
+                          <input type="checkbox" checked={remember} onChange={(e) => setRemember(e.target.checked)} />
+                          <span>连上之后记住{isKey ? "密码短语" : "密码"}，下次直接连</span>
+                        </label>
+                      )}
 
-                    {retry ? (
-                      <div className="connect-retry">
-                        <span className="spin" />
-                        <b>{retry.seconds} 秒后自动重连</b>
-                        <small>还会再试 {retry.left} 次</small>
-                        <button type="button" onClick={() => { lastRetry.current = null; setRetry(null); }}>不用了</button>
-                      </div>
-                    ) : phase.kind === "error" && (
-                      <div className="connect-error">
-                        <b>{phase.err.message}</b>
-                        {phase.err.detail && <small>{phase.err.detail}</small>}
-                      </div>
-                    )}
+                      {retry ? (
+                        <div className="connect-retry">
+                          <span className="spin" />
+                          <b>{retry.seconds} 秒后自动重连</b>
+                          <small>还会再试 {retry.left} 次</small>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              lastRetry.current = null;
+                              setRetry(null);
+                            }}
+                          >
+                            不用了
+                          </button>
+                        </div>
+                      ) : (
+                        phase.kind === "error" && (
+                          <div className="connect-error">
+                            <b>{phase.err.message}</b>
+                            {phase.err.detail && <small>{phase.err.detail}</small>}
+                          </div>
+                        )
+                      )}
 
-                    <button className="btn-primary" type="button" disabled={connecting || !canConnect} onClick={() => connectByHand()}>
-                      {connecting ? "连接中……" : mode === "files" ? "连上并进文件面板" : "连接"}
-                    </button>
-                    {/* 没有那个勾的时候就别提「勾了记住」，说的是屏幕上不存在的东西 */}
-                    {(!saved || typed) && (
-                      <p className="form-note">
-                        <IconLock size={13} />
-                        勾了记住就交给系统钥匙串保管（Windows 凭据管理器 / macOS 钥匙串），我们自己的文件里没有明文。
-                      </p>
-                    )}
-                  </>
-                )}
-              </div>
+                      <button
+                        className="btn-primary"
+                        type="button"
+                        disabled={connecting || !canConnect}
+                        onClick={() => connectByHand()}
+                      >
+                        {connecting ? "连接中……" : mode === "files" ? "连上并进文件面板" : "连接"}
+                      </button>
+                      {/* 没有那个勾的时候就别提「勾了记住」，说的是屏幕上不存在的东西 */}
+                      {(!saved || typed) && (
+                        <p className="form-note">
+                          <IconLock size={13} />
+                          勾了记住就交给系统钥匙串保管（Windows 凭据管理器 / macOS 钥匙串），我们自己的文件里没有明文。
+                        </p>
+                      )}
+                    </>
+                  )}
+                </div>
               )}
             </div>
           )}
@@ -864,8 +1046,10 @@ export function SessionView({
 
         {/* 断了也不卸载：传输队列和两边的目录留在那儿，重连回来接着用 */}
         {filesMounted && (
-          <div className="session-pane" style={{ display: mode === "files" ? "flex" : "none" }}>
+          <div className="session-pane" style={{ display: open && mode === "files" ? "flex" : "none" }}>
             <SftpPanel
+              tabId={tabId}
+              production={environment(conn) === "生产"}
               sessionId={open ? phase.sessionId : null}
               connId={conn.id}
               active={active && mode === "files"}
@@ -889,13 +1073,16 @@ export function SessionView({
               // 状态面板那条通道后面没有 PTY，在那儿执行只会挂住
               if (!open) return;
               setMode("term");
-              void invoke("ssh_write", { sessionId: phase.sessionId, data: `${command}
-` }).catch(() => {});
+              void invoke("ssh_write", {
+                sessionId: phase.sessionId,
+                data: `${command}
+`,
+              }).catch(() => {});
             }}
           />
         </div>
 
-        <div className="session-pane" style={{ display: mode === "tunnel" ? "flex" : "none" }}>
+        <div className="session-pane" style={{ display: open && mode === "tunnel" ? "flex" : "none" }}>
           <TunnelPanel
             sessionId={open ? phase.sessionId : null}
             tunnels={conn.tunnels ?? []}
@@ -909,7 +1096,20 @@ export function SessionView({
             conn={conn}
             status={open ? "live" : "down"}
             embedded
-            onSave={onSaveConn}
+            onSave={(next) => {
+              if (identity(next) !== identity(conn)) {
+                if (open || attempt.current || retry || busy(tabId)) throw storageError("请先断开连接或停止重连，再更改目标");
+                onSaveConn(next);
+                setPassword("");
+                setPassphrase("");
+                setSaved(false);
+                setAskHost(null);
+                setHistoryId("");
+                setFilesMounted(false);
+                setPhase({ kind: "idle" });
+                setEncoding(next.encoding || DEFAULT_ENCODING);
+              } else onSaveConn(next);
+            }}
             onSecret={takeTyped}
             onDelete={onDeleteConn}
             onDirtyChange={onConfigDirty}
@@ -958,12 +1158,15 @@ interface AuthAskProps {
 function AuthAsk({ ask, busy, onSubmit, onCancel }: AuthAskProps) {
   // 服务器每换一组问题就重新来过，别把上一组的答案留在框里
   const [answers, setAnswers] = useState<string[]>(() => ask.prompts.map(() => ""));
-  useEffect(() => { setAnswers(ask.prompts.map(() => "")); }, [ask]);
+  useEffect(() => {
+    setAnswers(ask.prompts.map(() => ""));
+  }, [ask]);
 
-  const put = (index: number, value: string) =>
-    setAnswers((old) => old.map((one, i) => (i === index ? value : one)));
+  const put = (index: number, value: string) => setAnswers((old) => old.map((one, i) => (i === index ? value : one)));
 
-  const send = () => { if (!busy) onSubmit(answers); };
+  const send = () => {
+    if (!busy) onSubmit(answers);
+  };
 
   return (
     <div className="connect-card auth-ask">
@@ -991,7 +1194,9 @@ function AuthAsk({ ask, busy, onSubmit, onCancel }: AuthAskProps) {
       <button className="btn-primary" type="button" disabled={busy} onClick={send}>
         {busy ? "验证中……" : "提交"}
       </button>
-      <button className="btn-ghost" type="button" onClick={onCancel}>算了，不连了</button>
+      <button className="btn-ghost" type="button" onClick={onCancel}>
+        算了，不连了
+      </button>
       <p className="form-note">
         <IconLock size={13} />
         一次性验证码只在这一次连接里用，不会存进钥匙串。

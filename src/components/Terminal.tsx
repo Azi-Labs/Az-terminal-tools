@@ -1,10 +1,11 @@
+import { loadSettings, type AppSettings } from "../store";
 import { useEffect, useRef, useState } from "react";
 import { Terminal as XTerm } from "@xterm/xterm";
 import { FitAddon } from "@xterm/addon-fit";
 import { WebLinksAddon } from "@xterm/addon-web-links";
 import { SearchAddon } from "@xterm/addon-search";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { readStream } from "../streams";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { ContextMenu, menuAt, type MenuEntry, type MenuState } from "./ContextMenu";
 import { matchShortcut } from "../shortcuts";
@@ -16,6 +17,7 @@ import "@xterm/xterm/css/xterm.css";
 
 interface TerminalProps {
   sessionId: string;
+  readOnly?: boolean;
   /** 配色方案 id */
   scheme: string;
   /** 用深版还是浅版（上层已按「跟随界面」算好） */
@@ -75,11 +77,22 @@ function refit(term: XTerm, fit: FitAddon, host: HTMLElement) {
 }
 
 export function Terminal({
-  sessionId, scheme, variant, fontSize, divider, onActivity, onInput, extraMenu, transport = "ssh", onOsc,
+  sessionId,
+  readOnly = false,
+  scheme,
+  variant,
+  fontSize,
+  divider,
+  onActivity,
+  onInput,
+  extraMenu,
+  transport = "ssh",
+  onOsc,
 }: TerminalProps) {
+  const locked = useRef(readOnly);
+  locked.current = readOnly;
   const writeCmd = transport === "pty" ? "pty_write" : "ssh_write";
   const resizeCmd = transport === "pty" ? "pty_resize" : "ssh_resize";
-  const dataEvent = transport === "pty" ? "pty://data/" : "ssh://data/";
   const oscRef = useRef(onOsc);
   oscRef.current = onOsc;
   const hostRef = useRef<HTMLDivElement>(null);
@@ -113,7 +126,10 @@ export function Terminal({
   /** 从历史里找一条以当前输入打头的 */
   const refreshHint = () => {
     const now = typed.current;
-    if (!tracking.current || now.trim().length < 3) { setHint(null); return; }
+    if (!tracking.current || now.trim().length < 3) {
+      setHint(null);
+      return;
+    }
     // 从新到旧找：最近敲过的那条最可能是想要的
     const found = history.current.find((one) => one.startsWith(now) && one.length > now.length);
     setHint(found ?? null);
@@ -172,7 +188,7 @@ export function Terminal({
     typed.current = one;
     setHint(null);
     activity.current?.();
-    invoke(writeCmd, { sessionId, data: rest }).catch(() => {});
+    if (!locked.current) invoke(writeCmd, { sessionId, data: rest }).catch(() => {});
     echo.current?.(rest);
   };
   const takeHintRef = useRef(takeHint);
@@ -210,16 +226,38 @@ export function Terminal({
   const openMenu = (e: React.MouseEvent) => {
     const term = termRef.current;
     const picked = term?.getSelection() ?? "";
-    setMenu(menuAt(e, [
-      { label: "复制", hint: "Ctrl+Shift+C", disabled: !picked, onClick: () => void copyText(picked) },
-      { label: "粘贴", hint: "Ctrl+Shift+V", onClick: () => { void paste(); term?.focus(); } },
-      null,
-      { label: "查找", hint: "Ctrl+Shift+F", onClick: () => setFinding(true) },
-      { label: "全选", hint: "Ctrl+Shift+A", onClick: () => term?.selectAll() },
-      { label: "清屏（只清本地回滚）", hint: "Ctrl+Shift+K", onClick: () => { term?.clear(); term?.focus(); } },
-      { label: "插一条分割线", onClick: () => { drawDivider(term); term?.focus(); } },
-      ...(extraMenu && extraMenu.length > 0 ? [null, ...extraMenu] : []),
-    ]));
+    setMenu(
+      menuAt(e, [
+        { label: "复制", hint: "Ctrl+Shift+C", disabled: !picked, onClick: () => void copyText(picked) },
+        {
+          label: "粘贴",
+          hint: "Ctrl+Shift+V",
+          onClick: () => {
+            void paste();
+            term?.focus();
+          },
+        },
+        null,
+        { label: "查找", hint: "Ctrl+Shift+F", onClick: () => setFinding(true) },
+        { label: "全选", hint: "Ctrl+Shift+A", onClick: () => term?.selectAll() },
+        {
+          label: "清屏（只清本地回滚）",
+          hint: "Ctrl+Shift+K",
+          onClick: () => {
+            term?.clear();
+            term?.focus();
+          },
+        },
+        {
+          label: "插一条分割线",
+          onClick: () => {
+            drawDivider(term);
+            term?.focus();
+          },
+        },
+        ...(extraMenu && extraMenu.length > 0 ? [null, ...extraMenu] : []),
+      ]),
+    );
   };
 
   useEffect(() => {
@@ -312,7 +350,7 @@ export function Terminal({
     // 用户输入送往服务器；回车时顺手在本地画条分割线，把这条命令的输出圈出来
     const onData = term.onData((data) => {
       activity.current?.();
-      invoke(writeCmd, { sessionId, data }).catch(() => {});
+      if (!locked.current) invoke(writeCmd, { sessionId, data }).catch(() => {});
       echo.current?.(data);
       noteInput(data);
       if (dividerOn.current && data.includes("\r")) drawDivider(term);
@@ -321,15 +359,9 @@ export function Terminal({
     // 服务器输出写入终端。
     // 字节 → 文本在 Rust 侧按会话编码解好了（解码器跨包保持状态，
     // 一个汉字被拆在两个包里也不会吐问号），这边拿到的直接是文本。
-    let unlisten: UnlistenFn | undefined;
-    let dead = false;
-    listen<string>(`${dataEvent}${sessionId}`, (event) => {
+    const unlisten = readStream(sessionId, (text) => {
       activity.current?.();
-      term.write(event.payload);
-    }).then((fn) => {
-      // 监听挂好之前终端就卸了（StrictMode 必现）：不能让它留着往已经 dispose 的 term 里写
-      if (dead) fn();
-      else unlisten = fn;
+      term.write(text);
     });
 
     // 窗口尺寸变化 → 同步 PTY（切到别的页时宽高为 0，别去 fit，会把终端算崩）
@@ -351,7 +383,6 @@ export function Terminal({
     term.focus();
 
     return () => {
-      dead = true;
       onData.dispose();
       unlisten?.();
       observer.disconnect();
@@ -365,6 +396,28 @@ export function Terminal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [sessionId]);
 
+  useEffect(() => {
+    const update = (event?: Event) => {
+      const settings = event ? (event as CustomEvent<AppSettings>).detail : loadSettings();
+      const term = termRef.current;
+      if (!term) return;
+      term.options.fontFamily = '"' + settings.font + '", Consolas, monospace';
+      term.options.cursorStyle = settings.cursor;
+      term.options.lineHeight = settings.lineHeight / 100;
+      const host = hostRef.current,
+        fit = fitRef.current;
+      if (host?.clientWidth && host.clientHeight && fit) {
+        refit(term, fit, host);
+        invoke(resizeCmd, { sessionId, cols: term.cols, rows: term.rows }).catch(() => {});
+      }
+    };
+    update();
+    window.addEventListener("azterm:settings", update);
+    return () => window.removeEventListener("azterm:settings", update);
+  }, [sessionId, resizeCmd]);
+  useEffect(() => {
+    if (termRef.current) termRef.current.options.disableStdin = readOnly;
+  }, [readOnly, sessionId]);
   // 配色 / 字号热更新；画布外的留白也跟着配色，别一半深一半浅
   useEffect(() => {
     const term = termRef.current;
@@ -403,23 +456,40 @@ export function Terminal({
             autoFocus
             value={query}
             placeholder="在回滚里找字"
-            onChange={(e) => { setQuery(e.target.value); searchRef.current?.findNext(e.target.value); }}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              searchRef.current?.findNext(e.target.value);
+            }}
             onKeyDown={(e) => {
               if (e.key === "Enter") find(e.shiftKey ? -1 : 1);
               if (e.key === "Escape") closeFind();
             }}
           />
-          <button type="button" title="上一个（Shift+Enter）" onClick={() => find(-1)}>↑</button>
-          <button type="button" title="下一个（Enter）" onClick={() => find(1)}>↓</button>
-          <button type="button" title="关掉（Esc）" onClick={closeFind}><IconX size={13} /></button>
+          <button type="button" title="上一个（Shift+Enter）" onClick={() => find(-1)}>
+            ↑
+          </button>
+          <button type="button" title="下一个（Enter）" onClick={() => find(1)}>
+            ↓
+          </button>
+          <button type="button" title="关掉（Esc）" onClick={closeFind}>
+            <IconX size={13} />
+          </button>
         </div>
       )}
       <div className="term-host" ref={hostRef} onContextMenu={openMenu} />
       {hint && (
-        <div className="term-hint" onMouseDown={(e) => { e.preventDefault(); takeHint(); }} title="点一下，或者按 → 采纳">
+        <div
+          className="term-hint"
+          onMouseDown={(e) => {
+            e.preventDefault();
+            takeHint();
+          }}
+          title="点一下，或者按 → 采纳"
+        >
           <span className="term-hint-key">→</span>
           <code>
-            <b>{hint.slice(0, typed.current.length)}</b>{hint.slice(typed.current.length)}
+            <b>{hint.slice(0, typed.current.length)}</b>
+            {hint.slice(typed.current.length)}
           </code>
           <small>这条会话里敲过</small>
         </div>
@@ -431,7 +501,10 @@ export function Terminal({
           message={`${linkAsk}\n\n这是服务器输出里的地址，看清楚了再开。`}
           confirmText="打开"
           onConfirm={() => void openUrl(linkAsk)}
-          onClose={() => { setLinkAsk(null); termRef.current?.focus(); }}
+          onClose={() => {
+            setLinkAsk(null);
+            termRef.current?.focus();
+          }}
         />
       )}
     </div>

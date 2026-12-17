@@ -15,6 +15,7 @@ interface TextFile {
   size: number;
   mode?: number | null;
   mtime: number;
+  digest: string;
   /** 这次按哪种编码读进来的 */
   encoding: string;
   /** 解码时撞上坏字节 —— 多半是编码挑错了 */
@@ -45,6 +46,7 @@ const TAB = "  ";
  */
 export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChange, onClose }: FileEditorProps) {
   const [text, setText] = useState("");
+  const [compare, toggleCompare] = useState(false);
   const [origin, setOrigin] = useState("");
   const [meta, setMeta] = useState<TextFile | null>(null);
   const [state, setState] = useState<"loading" | "ready" | "saving">("loading");
@@ -65,7 +67,9 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
   const dirty = text !== origin;
   const notify = useRef(onDirtyChange);
   notify.current = onDirtyChange;
-  useEffect(() => { notify.current(dirty); }, [dirty]);
+  useEffect(() => {
+    notify.current(dirty);
+  }, [dirty]);
 
   // 会话 id 会因为「掉线 → 重连」换一个新的。它只用来决定「现在能不能写回去」，
   // 绝不能牵动重新读取 —— 那会把用户正在改、还没存的内容悄悄换成服务器上的版本。
@@ -80,90 +84,108 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
     );
   };
 
-  const load = useCallback(async (as?: string) => {
-    setState("loading");
-    setErr(null);
-    try {
-      const file =
-        side === "local"
-          ? await invoke<TextFile>("local_read_text", { path, encoding: as ?? null })
-          : await invoke<TextFile>("sftp_read_text", { sessionId: session.current, path, encoding: as ?? null });
-      setMeta(file);
-      setText(file.content);
-      setOrigin(file.content);
-      setLoaded(true);
-      setState("ready");
-    } catch (e) {
-      fail(e);
-      setState("ready");
-    }
-  }, [side, path]);
+  const load = useCallback(
+    async (as?: string) => {
+      setState("loading");
+      setErr(null);
+      try {
+        const file =
+          side === "local"
+            ? await invoke<TextFile>("local_read_text", { path, encoding: as ?? null })
+            : await invoke<TextFile>("sftp_read_text", { sessionId: session.current, path, encoding: as ?? null });
+        setMeta(file);
+        setText(file.content);
+        setOrigin(file.content);
+        setLoaded(true);
+        setState("ready");
+      } catch (e) {
+        fail(e);
+        setState("ready");
+      }
+    },
+    [side, path],
+  );
 
   // 只在挂载时读一次；之后要重读得用户自己点，省得吞掉他没保存的改动。
   // 首次用哪种编码只看开这个标签的那一刻，之后连接改了编码也不会牵动这里
   const startEncoding = useRef(defaultEncoding);
-  useEffect(() => { void load(startEncoding.current); }, [load]);
+  useEffect(() => {
+    void load(startEncoding.current);
+  }, [load]);
 
   /** 点「重新读取」：有改动先问一句 */
   const reload = () => {
-    if (dirty) { setAsk({ kind: "reload" }); return; }
+    if (dirty) {
+      setAsk({ kind: "reload" });
+      return;
+    }
     void load(meta?.encoding);
   };
 
   /** 换一种编码重读。改过的内容会没，所以先问一句 */
   const rereadAs = (next: string) => {
     if (next === meta?.encoding) return;
-    if (dirty) { setAsk({ kind: "encoding", to: next }); return; }
+    if (dirty) {
+      setAsk({ kind: "encoding", to: next });
+      return;
+    }
     void load(next);
   };
 
   // 正在存的时候再按 Ctrl+S 不能再发一次：两次并发写，第一次改了 mtime，
   // 第二次的 expectMtime 对不上就会误报「被别人改过」
   const saving = useRef(false);
-  const save = useCallback(async (force = false) => {
-    if (saving.current) return;
-    if (!loaded) {
-      setErr({ message: "这个文件没读进来过，不能保存 —— 存下去等于把原文清空" });
-      return;
-    }
-    if (side === "remote" && !sessionId) {
-      setErr({ message: "连接不在了，回那个会话标签重连再存" });
-      return;
-    }
-    saving.current = true;
-    setState("saving");
-    setErr(null);
-    try {
-      // 读进来时是什么编码、什么换行、什么修改时间，原样交回去：
-      // 前两个决定怎么写，第三个用来判断这中间有没有别人动过
-      const args = {
-        path,
-        content: text,
-        encoding: meta?.encoding ?? null,
-        newline: meta?.newline ?? null,
-        expectMtime: meta?.mtime ?? null,
-        force,
-        bom: meta?.bom ?? false,
-      };
-      const mtime =
-        side === "local"
-          ? await invoke<number>("local_write_text", args)
-          : await invoke<number>("sftp_write_text", { sessionId, ...args });
-      setOrigin(text);
-      setSavedAt(Date.now());
-      setMeta((old) => (old ? { ...old, mtime, size: new TextEncoder().encode(text).length } : old));
-      // 文件面板正开着这个目录的话，让它把新时间和大小刷出来
-      window.dispatchEvent(new CustomEvent("az-term:fs-changed", { detail: { side, path } }));
-    } catch (e) {
-      // 别人改过：不自作主张，把选择权交回给用户
-      const detail = e && typeof e === "object" && "detail" in e ? String((e as { detail?: string }).detail ?? "") : "";
-      if (detail.startsWith("stale:")) { setAsk({ kind: "stale" }); return; }
-      fail(e);
-    } finally {
-      saving.current = false;
-      setState("ready");
-    }
-  }, [side, sessionId, path, text, loaded, meta?.encoding, meta?.newline, meta?.mtime, meta?.bom]);
+  const save = useCallback(
+    async (force = false) => {
+      if (saving.current) return;
+      if (!loaded) {
+        setErr({ message: "这个文件没读进来过，不能保存 —— 存下去等于把原文清空" });
+        return;
+      }
+      if (side === "remote" && !sessionId) {
+        setErr({ message: "连接不在了，回那个会话标签重连再存" });
+        return;
+      }
+      saving.current = true;
+      setState("saving");
+      setErr(null);
+      try {
+        // 读进来时是什么编码、什么换行、什么修改时间，原样交回去：
+        // 前两个决定怎么写，第三个用来判断这中间有没有别人动过
+        const args = {
+          path,
+          content: text,
+          encoding: meta?.encoding ?? null,
+          newline: meta?.newline ?? null,
+          expectDigest: meta?.digest,
+          expectMtime: meta?.mtime ?? null,
+          force,
+          bom: meta?.bom ?? false,
+        };
+        const saved =
+          side === "local"
+            ? await invoke<Pick<TextFile, "size" | "digest" | "mtime">>("local_write_text", args)
+            : await invoke<Pick<TextFile, "size" | "digest" | "mtime">>("sftp_write_text", { sessionId, ...args });
+        setOrigin(text);
+        setSavedAt(Date.now());
+        setMeta((old) => (old ? { ...old, ...saved } : old));
+        // 文件面板正开着这个目录的话，让它把新时间和大小刷出来
+        window.dispatchEvent(new CustomEvent("az-term:fs-changed", { detail: { side, path } }));
+      } catch (e) {
+        // 别人改过：不自作主张，把选择权交回给用户
+        const detail = e && typeof e === "object" && "detail" in e ? String((e as { detail?: string }).detail ?? "") : "";
+        if (detail.startsWith("stale:")) {
+          setAsk({ kind: "stale" });
+          return;
+        }
+        fail(e);
+      } finally {
+        saving.current = false;
+        setState("ready");
+      }
+    },
+    [side, sessionId, path, text, loaded, meta?.encoding, meta?.newline, meta?.mtime, meta?.digest, meta?.bom],
+  );
 
   const chmod = async (mode: number) => {
     if (!sessionId) return;
@@ -171,7 +193,9 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
       const next = await invoke<number>("sftp_chmod", { sessionId, path, mode });
       setMeta((old) => (old ? { ...old, mode: next } : old));
       window.dispatchEvent(new CustomEvent("az-term:fs-changed", { detail: { side, path } }));
-    } catch (e) { fail(e); }
+    } catch (e) {
+      fail(e);
+    }
   };
 
   const openMenu = (e: React.MouseEvent) => {
@@ -186,21 +210,30 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
         area.setSelectionRange(start + insert.length, start + insert.length);
       });
     };
-    setMenu(menuAt(e, [
-      { label: "剪切", disabled: !picked, onClick: () => { void copyText(picked); replaceSelection(""); } },
-      { label: "复制", disabled: !picked, onClick: () => void copyText(picked) },
-      { label: "粘贴", onClick: async () => replaceSelection(await pasteText()) },
-      { label: "全选", onClick: () => area?.select() },
-      null,
-      { label: "查找", hint: "Ctrl+F", onClick: () => openFind(false) },
-      { label: "替换", hint: "Ctrl+H", onClick: () => openFind(true) },
-      null,
-      { label: "保存", hint: "Ctrl+S", disabled: !dirty || !loaded, onClick: () => void save() },
-      { label: "重新读取", onClick: reload },
-      ...(side === "remote"
-        ? [null, { label: "改权限", hint: fmtMode(meta?.mode) || "chmod", onClick: () => setChmodOpen(true) }]
-        : []),
-    ]));
+    setMenu(
+      menuAt(e, [
+        {
+          label: "剪切",
+          disabled: !picked,
+          onClick: () => {
+            void copyText(picked);
+            replaceSelection("");
+          },
+        },
+        { label: "复制", disabled: !picked, onClick: () => void copyText(picked) },
+        { label: "粘贴", onClick: async () => replaceSelection(await pasteText()) },
+        { label: "全选", onClick: () => area?.select() },
+        null,
+        { label: "查找", hint: "Ctrl+F", onClick: () => openFind(false) },
+        { label: "替换", hint: "Ctrl+H", onClick: () => openFind(true) },
+        null,
+        { label: "保存", hint: "Ctrl+S", disabled: !dirty || !loaded, onClick: () => void save() },
+        { label: "重新读取", onClick: reload },
+        ...(side === "remote"
+          ? [null, { label: "改权限", hint: fmtMode(meta?.mode) || "chmod", onClick: () => setChmodOpen(true) }]
+          : []),
+      ]),
+    );
   };
 
   // —— 查找 / 替换 / 跳行 ——
@@ -241,7 +274,10 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
     const query = find?.query ?? "";
     if (!area || !query) return;
     const picked = text.slice(area.selectionStart, area.selectionEnd);
-    if (picked.toLowerCase() !== query.toLowerCase()) { seek(1); return; }
+    if (picked.toLowerCase() !== query.toLowerCase()) {
+      seek(1);
+      return;
+    }
     const at = area.selectionStart;
     const insert = find?.replace ?? "";
     setText(`${text.slice(0, at)}${insert}${text.slice(area.selectionEnd)}`);
@@ -280,7 +316,7 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
     const area = areaRef.current;
     const picked = area ? text.slice(area.selectionStart, area.selectionEnd) : "";
     setFind((old) => ({
-      query: picked && !picked.includes("\n") ? picked : old?.query ?? "",
+      query: picked && !picked.includes("\n") ? picked : (old?.query ?? ""),
       replace: old?.replace ?? "",
       withReplace,
     }));
@@ -292,10 +328,22 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
     const onKey = (e: KeyboardEvent) => {
       if (!e.ctrlKey && !e.metaKey) return;
       const key = e.key.toLowerCase();
-      if (key === "s") { e.preventDefault(); save(); }
-      if (key === "f") { e.preventDefault(); openFind(false); }
-      if (key === "h") { e.preventDefault(); openFind(true); }
-      if (key === "g") { e.preventDefault(); setFind((old) => old ?? { query: "", replace: "", withReplace: false }); }
+      if (key === "s") {
+        e.preventDefault();
+        save();
+      }
+      if (key === "f") {
+        e.preventDefault();
+        openFind(false);
+      }
+      if (key === "h") {
+        e.preventDefault();
+        openFind(true);
+      }
+      if (key === "g") {
+        e.preventDefault();
+        setFind((old) => old ?? { query: "", replace: "", withReplace: false });
+      }
     };
     const host = areaRef.current;
     host?.addEventListener("keydown", onKey);
@@ -328,11 +376,12 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
         <IconFileEdit size={15} />
         <b>{meta?.name ?? path.split(/[\\/]/).pop()}</b>
         {dirty && <span className="dot-dirty" title="还没存" />}
-        <span className="editor-path" title={path}>{path}</span>
+        <span className="editor-path" title={path}>
+          {path}
+        </span>
         <span className="foot-spacer" />
         <span className="editor-meta">
-          {side === "local" ? "本地" : "远程"} · {lines} 行
-          {meta ? ` · ${meta.newline === "crlf" ? "CRLF" : "LF"}` : ""}
+          {side === "local" ? "本地" : "远程"} · {lines} 行{meta ? ` · ${meta.newline === "crlf" ? "CRLF" : "LF"}` : ""}
           {meta ? ` · ${fmtSize(meta.size)}` : ""}
           {meta?.mtime ? ` · ${fmtMtime(meta.mtime)}` : ""}
         </span>
@@ -346,18 +395,19 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
           onChange={(e) => rereadAs(e.target.value)}
         >
           {ENCODINGS.map((one) => (
-            <option key={one.value} value={one.value}>{one.label}</option>
+            <option key={one.value} value={one.value}>
+              {one.label}
+            </option>
           ))}
         </select>
         {side === "remote" && (
-          <button
-            className="mode-chip"
-            type="button"
-            disabled={!sessionId}
-            onClick={() => setChmodOpen(true)}
-            title="改权限（chmod）"
-          >
+          <button className="mode-chip" type="button" disabled={!sessionId} onClick={() => setChmodOpen(true)} title="改权限（chmod）">
             {fmtMode(meta?.mode) || "权限"}
+          </button>
+        )}
+        {dirty && (
+          <button className="btn-ghost sm" onClick={() => toggleCompare((v) => !v)}>
+            {compare ? "关闭对比" : "对比改动"}
           </button>
         )}
         <button className="icon-btn sm" type="button" onClick={reload} title="重新读取（丢掉未保存的改动）" aria-label="重新读取">
@@ -381,26 +431,27 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
         <div className="editor-error">
           <b>{err.message}</b>
           {err.detail && <small>{err.detail}</small>}
-          <button type="button" onClick={() => setErr(null)} aria-label="知道了" title="知道了"><IconX size={12} /></button>
+          <button type="button" onClick={() => setErr(null)} aria-label="知道了" title="知道了">
+            <IconX size={12} />
+          </button>
         </div>
       )}
 
       {/* 解码时撞上坏字节：编码八成挑错了。这时候存回去会把原文毁掉，先拦一句 */}
       {meta?.lossy && (
-        <div className="editor-warn">
-          按 {meta.encoding} 解不干净，有乱码 · 换个编码重读（多半是 GBK），别直接存回去
-        </div>
+        <div className="editor-warn">按 {meta.encoding} 解不干净，有乱码 · 换个编码重读（多半是 GBK），别直接存回去</div>
       )}
 
       {/* 连接断了：内容原样留着，等重连再存，别让人白改一通 */}
       {side === "remote" && !sessionId && loaded && (
-        <div className="editor-warn">
-          连接断了 · 内容还在，{dirty ? "回那个会话标签重连之后就能保存" : "重连后可以继续编辑"}
-        </div>
+        <div className="editor-warn">连接断了 · 内容还在，{dirty ? "回那个会话标签重连之后就能保存" : "重连后可以继续编辑"}</div>
       )}
 
       {savedAt && !dirty && !err && (
-        <div className="editor-ok"><IconCheck size={13} />{fmtWhen(savedAt)}存回{side === "local" ? "本地" : "服务器"}了</div>
+        <div className="editor-ok">
+          <IconCheck size={13} />
+          {fmtWhen(savedAt)}存回{side === "local" ? "本地" : "服务器"}了
+        </div>
       )}
 
       {find && (
@@ -413,13 +464,23 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
             placeholder="查找"
             onChange={(e) => setFind({ ...find, query: e.target.value })}
             onKeyDown={(e) => {
-              if (e.key === "Enter") { e.preventDefault(); seek(e.shiftKey ? -1 : 1); }
-              if (e.key === "Escape") { setFind(null); areaRef.current?.focus(); }
+              if (e.key === "Enter") {
+                e.preventDefault();
+                seek(e.shiftKey ? -1 : 1);
+              }
+              if (e.key === "Escape") {
+                setFind(null);
+                areaRef.current?.focus();
+              }
             }}
           />
           <span className="find-count">{find.query ? `${hits} 处` : ""}</span>
-          <button type="button" title="上一个（Shift+Enter）" onClick={() => seek(-1)}>↑</button>
-          <button type="button" title="下一个（Enter）" onClick={() => seek(1)}>↓</button>
+          <button type="button" title="上一个（Shift+Enter）" onClick={() => seek(-1)}>
+            ↑
+          </button>
+          <button type="button" title="下一个（Enter）" onClick={() => seek(1)}>
+            ↓
+          </button>
 
           {find.withReplace ? (
             <>
@@ -430,11 +491,17 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
                 onChange={(e) => setFind({ ...find, replace: e.target.value })}
                 onKeyDown={(e) => e.key === "Enter" && replaceOne()}
               />
-              <button type="button" onClick={replaceOne} title="替换当前这个">替换</button>
-              <button type="button" onClick={replaceAll} title={`把 ${hits} 处全换掉`}>全换</button>
+              <button type="button" onClick={replaceOne} title="替换当前这个">
+                替换
+              </button>
+              <button type="button" onClick={replaceAll} title={`把 ${hits} 处全换掉`}>
+                全换
+              </button>
             </>
           ) : (
-            <button type="button" onClick={() => setFind({ ...find, withReplace: true })} title="Ctrl+H">替换…</button>
+            <button type="button" onClick={() => setFind({ ...find, withReplace: true })} title="Ctrl+H">
+              替换…
+            </button>
           )}
 
           <input
@@ -443,18 +510,31 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
             title="Ctrl+G · 输行号回车跳过去"
             onKeyDown={(e) => {
               if (e.key === "Enter") gotoLine((e.target as HTMLInputElement).value);
-              if (e.key === "Escape") { setFind(null); areaRef.current?.focus(); }
+              if (e.key === "Escape") {
+                setFind(null);
+                areaRef.current?.focus();
+              }
             }}
           />
-          <button type="button" title="关掉（Esc）" onClick={() => { setFind(null); areaRef.current?.focus(); }}>
+          <button
+            type="button"
+            title="关掉（Esc）"
+            onClick={() => {
+              setFind(null);
+              areaRef.current?.focus();
+            }}
+          >
             <IconX size={12} />
           </button>
         </div>
       )}
 
+      {dirty && compare && <ChangePreview before={origin} after={text} />}
       <div className="editor-body">
         <div className="editor-gutter" ref={gutterRef}>
-          {Array.from({ length: lines }, (_, i) => <span key={i}>{i + 1}</span>)}
+          {Array.from({ length: lines }, (_, i) => (
+            <span key={i}>{i + 1}</span>
+          ))}
         </div>
         <textarea
           ref={areaRef}
@@ -493,13 +573,39 @@ export function FileEditor({ side, path, sessionId, defaultEncoding, onDirtyChan
         />
       )}
       {chmodOpen && (
-        <ChmodDialog
-          name={meta?.name ?? path}
-          mode={meta?.mode ?? 0o644}
-          onApply={chmod}
-          onClose={() => setChmodOpen(false)}
-        />
+        <ChmodDialog name={meta?.name ?? path} mode={meta?.mode ?? 0o644} onApply={chmod} onClose={() => setChmodOpen(false)} />
       )}
     </div>
+  );
+}
+
+function ChangePreview({ before, after }: { before: string; after: string }) {
+  const a = before.split("\n"),
+    b = after.split("\n");
+  let first = 0,
+    lastA = a.length,
+    lastB = b.length;
+  while (first < Math.min(lastA, lastB) && a[first] === b[first]) first++;
+  while (lastA > first && lastB > first && a[lastA - 1] === b[lastB - 1]) {
+    lastA--;
+    lastB--;
+  }
+  const block = (lines: string[], last: number) =>
+    lines.slice(first, Math.min(first + 100, last)).join("\n") + (last - first > 100 ? "\n… 仅显示前 100 行" : "");
+  return (
+    <section className="change-preview">
+      <div>
+        <strong>
+          原文 · 第 {first + 1} 行起 · {lastA - first} 行
+        </strong>
+        <pre>{block(a, lastA)}</pre>
+      </div>
+      <div>
+        <strong>
+          当前 · 第 {first + 1} 行起 · {lastB - first} 行
+        </strong>
+        <pre>{block(b, lastB)}</pre>
+      </div>
+    </section>
   );
 }

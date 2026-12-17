@@ -83,7 +83,6 @@ input, textarea, select { font: inherit; }
   border-bottom: 1px solid var(--border);
 }
 .logo-mark { display: block; flex: none; }
-.logo-mark svg { width: 100%; height: 100%; display: block; }
 .brand b { font-size: 15px; letter-spacing: .02em; }
 .brand b i { font-style: normal; color: var(--brand); }
 

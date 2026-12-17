@@ -15,17 +15,22 @@ fn entry(conn_id: &str) -> Option<keyring::Entry> {
 /// 连接时取用；没存过或钥匙串不可用都返回 None
 pub(crate) fn load(conn_id: &str) -> Option<String> {
     let secret = entry(conn_id)?.get_password().ok()?;
-    if secret.is_empty() { None } else { Some(secret) }
+    if secret.is_empty() {
+        None
+    } else {
+        Some(secret)
+    }
 }
 
 /// 认证成功后才存，省得把打错的密码存进去
-pub(crate) fn save(conn_id: &str, secret: &str) {
+pub(crate) fn save(conn_id: &str, secret: &str) -> Result<(), SshError> {
     if secret.is_empty() {
-        return;
+        return Ok(());
     }
-    if let Some(entry) = entry(conn_id) {
-        let _ = entry.set_password(secret);
-    }
+    entry(conn_id)
+        .ok_or_else(|| SshError::plain("系统钥匙串不可用，请取消记住密码后重试"))?
+        .set_password(secret)
+        .map_err(|e| SshError::new("未保存密码，请取消记住密码后重试", e))
 }
 
 /// 前端问：这条连接记过密码没有

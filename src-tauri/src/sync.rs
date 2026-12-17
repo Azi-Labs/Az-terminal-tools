@@ -143,8 +143,8 @@ fn basic_auth(username: &str, password: &str) -> String {
 
 /// WebDAV 的账号密码存钥匙串，跟 SSH 的凭据一个地方，不落我们的配置文件
 #[tauri::command]
-pub fn sync_save_password(password: String) {
-    crate::creds::save("webdav", &password);
+pub fn sync_save_password(password: String) -> Result<(), crate::ssh::SshError> {
+    crate::creds::save("webdav", &password)
 }
 
 #[tauri::command]

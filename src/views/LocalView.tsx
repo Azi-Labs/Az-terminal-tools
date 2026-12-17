@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { prepare, release, onEnd } from "../streams";
 import { Terminal } from "../components/Terminal";
 import type { MenuEntry } from "../components/ContextMenu";
 import { IconPulse, IconTerminal } from "../components/icons";
-import { GitPanel, type GitInfo, type ShellFamily } from "../components/GitPanel";
+import { GitPanel, type GitInfo } from "../components/GitPanel";
 import { copyText } from "../clipboard";
 
-interface PtyInfo { shell: string; cwd: string; tracksCwd: boolean }
+interface PtyInfo {
+  shell: string;
+  cwd: string;
+  tracksCwd: boolean;
+}
 
-type Phase =
-  | { kind: "starting" }
-  | { kind: "open" }
-  | { kind: "exited"; code: number | null }
-  | { kind: "error"; message: string };
+type Phase = { kind: "starting" } | { kind: "open" } | { kind: "exited"; code: number | null } | { kind: "error"; message: string };
 
 interface LocalViewProps {
   tabId: string;
@@ -52,7 +52,11 @@ function cwdFromOsc(code: 7 | 9, data: string): string | null {
   const m = /^file:\/\/[^/]*(\/.*)$/.exec(data);
   if (!m) return null;
   let path = m[1];
-  try { path = decodeURIComponent(path); } catch { /* 原样用 */ }
+  try {
+    path = decodeURIComponent(path);
+  } catch {
+    /* 原样用 */
+  }
   // /C:/Users/x 这种 Windows 写法把开头的斜杠去掉
   if (/^\/[A-Za-z]:\//.test(path)) path = path.slice(1).replace(/\//g, "\\");
   return path;
@@ -63,7 +67,16 @@ function cwdFromOsc(code: 7 | 9, data: string): string | null {
  * shell 每次出提示符前上报目录，面板据此知道现在在哪个仓库里。
  */
 export function LocalView({
-  tabId, initialCwd, shell, termScheme, termVariant, termFontSize, termDivider, onCwd, onLive, appMenu,
+  tabId,
+  initialCwd,
+  shell,
+  termScheme,
+  termVariant,
+  termFontSize,
+  termDivider,
+  onCwd,
+  onLive,
+  appMenu,
 }: LocalViewProps) {
   /**
    * 这一次起的 shell 的 id。每次挂载都生成新的，而不是按标签固定：
@@ -88,37 +101,44 @@ export function LocalView({
 
   useEffect(() => {
     live.current = true;
-    return () => { live.current = false; };
+    return () => {
+      live.current = false;
+    };
   }, []);
 
   // 起 shell；卸载或重启时杀掉
   useEffect(() => {
     let dead = false;
-    let un: UnlistenFn | undefined;
+    let un: (() => void) | undefined;
     const id = `pty-${tabId}-${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     setPhase({ kind: "starting" });
     setPtyId(null);
-    listen<number | null>(`pty://exit/${id}`, (event) => {
-      if (dead) return;
-      setPhase({ kind: "exited", code: event.payload });
-      tellLive.current(null);
-    }).then((fn) => {
-      if (dead) fn();
-      else un = fn;
-    });
-    invoke<PtyInfo>("pty_open", { sessionId: id, shell: shell || null, cwd: initialCwd || null, cols: 120, rows: 30 })
+    prepare(id, "pty")
+      .then(() => invoke<PtyInfo>("pty_open", { sessionId: id, shell: shell || null, cwd: initialCwd || null, cols: 120, rows: 30 }))
       .then((got) => {
-        if (dead) { invoke("pty_close", { sessionId: id }).catch(() => {}); return; }
+        if (dead) {
+          invoke("pty_close", { sessionId: id }).catch(() => {});
+          return;
+        }
         setInfo(got);
         setCwd(got.cwd);
         setPtyId(id);
         setPhase({ kind: "open" });
         tellLive.current(id);
+        un = onEnd(id, (code) => {
+          if (!dead) {
+            setPhase({ kind: "exited", code: typeof code === "number" ? code : null });
+            tellLive.current(null);
+          }
+        });
       })
-      .catch((e) => { if (!dead) setPhase({ kind: "error", message: errText(e) }); });
+      .catch((e) => {
+        if (!dead) setPhase({ kind: "error", message: errText(e) });
+      });
     return () => {
       dead = true;
       un?.();
+      release(id);
       invoke("pty_close", { sessionId: id }).catch(() => {});
       tellLive.current(null);
     };
@@ -130,14 +150,30 @@ export function LocalView({
   // 每次问都带个序号，回来时不是最新那一次就丢掉：cd 得快的时候（或者刚起 shell 时
   // 初始目录和 shell 报回来的目录一前一后），先发的那次后回来会把新目录的结果盖掉，
   // 面板就停在上一个仓库上不动了。
+  const [checkedDir, markDir] = useState("");
   const gitSeq = useRef(0);
   const refreshGit = useCallback((dir: string) => {
     const mine = (gitSeq.current += 1);
     const fresh = () => live.current && gitSeq.current === mine;
-    if (!dir) { setGit(null); setGitErr(null); return; }
+    if (!dir) {
+      setGit(null);
+      setGitErr(null);
+      return;
+    }
     invoke<GitInfo | null>("git_info", { cwd: dir })
-      .then((got) => { if (fresh()) { setGit(got); setGitErr(null); } })
-      .catch((e) => { if (fresh()) { setGit(null); setGitErr(errText(e)); } });
+      .then((got) => {
+        if (fresh()) {
+          markDir(dir);
+          setGit(got);
+          setGitErr(null);
+        }
+      })
+      .catch((e) => {
+        if (fresh()) {
+          setGit(null);
+          setGitErr(errText(e));
+        }
+      });
   }, []);
   useEffect(() => {
     if (!cwd) return;
@@ -154,9 +190,17 @@ export function LocalView({
   const onInput = (data: string) => {
     if (!data.includes("\r")) return;
     if (bump.current !== null) window.clearTimeout(bump.current);
-    bump.current = window.setTimeout(() => { bump.current = null; refreshGit(cwdRef.current); }, 1200);
+    bump.current = window.setTimeout(() => {
+      bump.current = null;
+      refreshGit(cwdRef.current);
+    }, 1200);
   };
-  useEffect(() => () => { if (bump.current !== null) window.clearTimeout(bump.current); }, []);
+  useEffect(
+    () => () => {
+      if (bump.current !== null) window.clearTimeout(bump.current);
+    },
+    [],
+  );
 
   const send = (cmd: string) => {
     if (phase.kind !== "open" || !ptyId) return;
@@ -171,9 +215,24 @@ export function LocalView({
   };
 
   const shellName = info?.shell.replace(/^.*[\\/]/, "").replace(/\.exe$/i, "") ?? "shell";
-  /** git 面板往终端里送命令时按这个加引号：PowerShell 和 POSIX 的转义规则不一样 */
-  const shellFamily: ShellFamily =
-    /^(pwsh|powershell)$/i.test(shellName) ? "pwsh" : /^cmd$/i.test(shellName) ? "cmd" : "posix";
+  const [running, setRunning] = useState(false);
+  const [output, setOutput] = useState("");
+  const runGit = async (args: string[]) => {
+    if (!git || running || checkedDir !== cwdRef.current) return false;
+    setRunning(true);
+    setOutput("");
+    try {
+      const out = await invoke<string>("git_run", { root: git.root, args });
+      setOutput(git.root + " · " + args[0] + "\n" + (out || "已完成"));
+      return true;
+    } catch (e) {
+      setOutput(git.root + "\n" + errText(e));
+      return false;
+    } finally {
+      setRunning(false);
+      refreshGit(cwdRef.current);
+    }
+  };
 
   const termMenu: MenuEntry[] = [
     { label: gitOpen ? "收起 git 面板" : "展开 git 面板", onClick: () => setGitOpen((on) => !on) },
@@ -206,7 +265,10 @@ export function LocalView({
             onChange={(e) => setTypedCwd(e.target.value)}
             onBlur={() => setTypedCwd(null)}
             onKeyDown={(e) => {
-              if (e.key === "Enter" && !e.nativeEvent.isComposing) { setCwd(typedCwd.trim()); setTypedCwd(null); }
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                setCwd(typedCwd.trim());
+                setTypedCwd(null);
+              }
               if (e.key === "Escape") setTypedCwd(null);
             }}
           />
@@ -214,7 +276,13 @@ export function LocalView({
         <span className="foot-spacer" />
         <div className="local-quick">
           {QUICK.map((one) => (
-            <button key={one.cmd} className="btn-ghost sm" type="button" disabled={phase.kind !== "open"} onClick={() => send(one.cmd)}>
+            <button
+              key={one.cmd}
+              className="btn-ghost sm"
+              type="button"
+              disabled={phase.kind !== "open"}
+              onClick={() => send(one.cmd)}
+            >
               {one.label}
             </button>
           ))}
@@ -225,16 +293,26 @@ export function LocalView({
           title={gitOpen ? "收起 git 面板" : "展开 git 面板"}
           onClick={() => setGitOpen((on) => !on)}
         >
-          <IconPulse size={13} />git
+          <IconPulse size={13} />
+          git
         </button>
       </div>
 
       <div className="local-body">
         <div className="local-term">
-          {phase.kind === "open" && ptyId && (
+          {(running || output) && (
+            <div className="git-result">
+              <button className="btn-ghost" disabled={running} onClick={() => setOutput("")}>
+                {running ? "运行中" : "收起"}
+              </button>
+              <pre>{output}</pre>
+            </div>
+          )}
+          {ptyId && (
             <Terminal
               sessionId={ptyId}
               transport="pty"
+              readOnly={phase.kind !== "open"}
               scheme={termScheme}
               variant={termVariant}
               fontSize={termFontSize}
@@ -247,15 +325,24 @@ export function LocalView({
           {phase.kind === "starting" && <p className="page-hint local-hint">正在起 shell……</p>}
           {phase.kind === "exited" && (
             <div className="local-exit">
-              <b>shell 退出了{phase.code !== null && phase.code !== 0 ? `（退出码 ${phase.code > 255 ? `0x${phase.code.toString(16).toUpperCase()}` : phase.code}）` : ""}</b>
-              <button className="btn-primary sm" type="button" onClick={() => setRun((n) => n + 1)}>再开一个</button>
+              <b>
+                shell 退出了
+                {phase.code !== null && phase.code !== 0
+                  ? `（退出码 ${phase.code > 255 ? `0x${phase.code.toString(16).toUpperCase()}` : phase.code}）`
+                  : ""}
+              </b>
+              <button className="btn-primary sm" type="button" onClick={() => setRun((n) => n + 1)}>
+                再开一个
+              </button>
             </div>
           )}
           {phase.kind === "error" && (
             <div className="local-exit">
               <b>{phase.message}</b>
               <small>设置里可以指定 shell 的路径；留空就是自动挑 pwsh / PowerShell / $SHELL。</small>
-              <button className="btn-primary sm" type="button" onClick={() => setRun((n) => n + 1)}>再试</button>
+              <button className="btn-primary sm" type="button" onClick={() => setRun((n) => n + 1)}>
+                再试
+              </button>
             </div>
           )}
         </div>
@@ -264,10 +351,10 @@ export function LocalView({
           <GitPanel
             git={git}
             error={gitErr}
-            ready={phase.kind === "open"}
+            ready={phase.kind === "open" && !running && !!git && checkedDir === cwd}
             tracksCwd={info?.tracksCwd ?? true}
-            shellFamily={shellFamily}
-            onRun={send}
+            key={git?.root}
+            onRun={runGit}
             onRefresh={() => refreshGit(cwd)}
             onClose={() => setGitOpen(false)}
           />
@@ -276,4 +363,3 @@ export function LocalView({
     </div>
   );
 }
-

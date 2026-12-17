@@ -1,3 +1,6 @@
+import { loadSettings } from "../store";
+import { resolveConflicts, type Choice } from "../transfer";
+import { reportJobs } from "../jobs";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -48,6 +51,8 @@ import {
 import type { Bookmark, FsEntry, FsListing } from "../types";
 
 interface SftpPanelProps {
+  production: boolean;
+  tabId: string;
   /**
    * 已连上的 SSH 会话 id —— SFTP 复用它，不重新认证。
    * 断线时是 null：面板留着不卸载，传输队列和两边的目录都还看得见，
@@ -103,7 +108,11 @@ const ROW_H = 28;
 /** 超过这么多项才开虚拟滚动 */
 const VIRTUAL_FROM = 200;
 
-const baseName = (path: string) => path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? path;
+const baseName = (path: string) =>
+  path
+    .replace(/[\\/]+$/, "")
+    .split(/[\\/]/)
+    .pop() ?? path;
 /** child 是不是就在 parent 里面（含 parent 自己）；按整段比，不是纯前缀 */
 function under(parent: string, child: string): boolean {
   if (parent === child) return true;
@@ -132,7 +141,7 @@ const errText = (e: unknown) =>
  * 多选（Ctrl / Shift）、目录整体传输、传输排队都在这儿；
  * 传输本身走 Rust 分块流，进度在底部队列条上走。
  */
-export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEditFile, onOpenLog }: SftpPanelProps) {
+export function SftpPanel({ production, tabId, sessionId, connId, active, lanes, onActivity, onEditFile, onOpenLog }: SftpPanelProps) {
   const [local, setLocal] = useState<FsListing | null>(null);
   const [remote, setRemote] = useState<FsListing | null>(null);
   const [sel, setSel] = useState<Record<Side, string[]>>({ local: [], remote: [] });
@@ -158,7 +167,9 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
   const clipRef = useRef<{ side: Side; entries: FsEntry[]; cut: boolean } | null>(null);
 
   /** 面板内拖拽：拖的东西是谁、现在悬在哪 */
-  const [drag, setDrag] = useState<{ from: Side; count: number; x: number; y: number; to: Side | null; dir: string | null } | null>(null);
+  const [drag, setDrag] = useState<{ from: Side; count: number; x: number; y: number; to: Side | null; dir: string | null } | null>(
+    null,
+  );
   const dragRef = useRef<{ from: Side; entries: FsEntry[]; x: number; y: number; live: boolean } | null>(null);
   const hoverRef = useRef<{ to: Side | null; dir: string | null }>({ to: null, dir: null });
 
@@ -167,6 +178,8 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
   const listRef = useRef<XferTask[]>([]);
   const runningRef = useRef(false);
   const cancelRef = useRef(false);
+  const pausedRef = useRef(false);
+  const [paused, setPaused] = useState(false);
   const [queueOpen, setQueueOpen] = useState(false);
   /** 目标位置有同名文件，等用户决定覆盖还是跳过 */
   const [clash, setClash] = useState<{ tasks: XferTask[]; hits: Conflict[] } | null>(null);
@@ -215,35 +228,46 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       setErr(null);
     } catch (e) {
       if (seq !== localSeq.current) return;
-      if (quiet) { void goLocal(""); return; }
+      if (quiet) {
+        void goLocal("");
+        return;
+      }
       fail(e);
     }
   }, []);
 
-  const goRemote = useCallback(async (path: string, quiet = false) => {
-    if (!sessionId) return;
-    beat.current?.();
-    const seq = (remoteSeq.current += 1);
-    try {
-      const listing = await invoke<FsListing>("sftp_list", { sessionId, path });
-      if (seq !== remoteSeq.current) return;
-      setRemote(listing);
-      setRemoteHome((home) => home || listing.path);
-      rememberDir(connId, listing.path);
-      setSel((s) => ({ ...s, remote: [] }));
-      setErr(null);
-    } catch (e) {
-      if (seq !== remoteSeq.current) return;
-      if (quiet) { void goRemote(""); return; }
-      fail(e);
-    }
-  }, [sessionId, connId]);
+  const goRemote = useCallback(
+    async (path: string, quiet = false) => {
+      if (!sessionId) return;
+      beat.current?.();
+      const seq = (remoteSeq.current += 1);
+      try {
+        const listing = await invoke<FsListing>("sftp_list", { sessionId, path });
+        if (seq !== remoteSeq.current) return;
+        setRemote(listing);
+        setRemoteHome((home) => home || listing.path);
+        rememberDir(connId, listing.path);
+        setSel((s) => ({ ...s, remote: [] }));
+        setErr(null);
+      } catch (e) {
+        if (seq !== remoteSeq.current) return;
+        if (quiet) {
+          void goRemote("");
+          return;
+        }
+        fail(e);
+      }
+    },
+    [sessionId, connId],
+  );
 
   // 开面板：回到上次待的目录；顺手取「此电脑」的位置列表
   useEffect(() => {
     goLocal(lastDir("local"), true);
     goRemote(lastDir(connId), true);
-    invoke<Place[]>("local_places").then(setPlaces).catch(() => {});
+    invoke<Place[]>("local_places")
+      .then(setPlaces)
+      .catch(() => {});
   }, [goLocal, goRemote, connId]);
 
   // 每个文件各自的传输进度（可能好几条同时在跑）
@@ -270,29 +294,36 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       if (dead) fn();
       else un = fn;
     });
-    return () => { dead = true; un?.(); };
+    return () => {
+      dead = true;
+      un?.();
+    };
   }, [sessionId]);
 
   // —— 速度和剩余时间 ——
   // 拿「这一秒又传了多少字节」算瞬时速度，再用几次的平均抹掉抖动。
   // 只看当前这批正在传的字节数：文件切换的那一下会归零，所以累计值另外记。
   const flowed = useRef({ at: 0, bytes: 0, ema: 0 });
-  const doneBytes = useMemo(
-    () => Object.values(progress).reduce((sum, one) => sum + one.done, 0),
-    [progress],
-  );
+  const doneBytes = useMemo(() => Object.values(progress).reduce((sum, one) => sum + one.done, 0), [progress]);
   const doneRef = useRef(0);
   doneRef.current = doneBytes;
   const finishedBytes = useRef(0);
 
   useEffect(() => {
     const running = Object.keys(progress).length > 0;
-    if (!running) { setRate(null); flowed.current = { at: 0, bytes: 0, ema: 0 }; return; }
+    if (!running) {
+      setRate(null);
+      flowed.current = { at: 0, bytes: 0, ema: 0 };
+      return;
+    }
     const timer = setInterval(() => {
       const now = Date.now();
       const seen = flowed.current;
       const total = finishedBytes.current + doneRef.current;
-      if (seen.at === 0) { flowed.current = { at: now, bytes: total, ema: 0 }; return; }
+      if (seen.at === 0) {
+        flowed.current = { at: now, bytes: total, ema: 0 };
+        return;
+      }
       const seconds = (now - seen.at) / 1000;
       if (seconds <= 0) return;
       const speed = Math.max(0, (total - seen.bytes) / seconds);
@@ -300,19 +331,24 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       const ema = seen.ema === 0 ? speed : seen.ema * 0.6 + speed * 0.4;
       flowed.current = { at: now, bytes: total, ema };
 
-      const left = listRef.current
-        .filter((one) => one.kind === "file" && (one.status === "wait" || one.status === "run"))
-        .reduce((sum, one) => sum + one.size, 0) - doneRef.current;
+      const left =
+        listRef.current
+          .filter((one) => one.kind === "file" && (one.status === "wait" || one.status === "run"))
+          .reduce((sum, one) => sum + one.size, 0) - doneRef.current;
       setRate({ speed: ema, eta: ema > 1024 ? Math.max(0, left) / ema : 0 });
     }, 1000);
     return () => clearInterval(timer);
   }, [progress]);
 
   // 读 ref 而不是 state：传输结束时刷新的得是"现在"待的目录，不是传输开始时那个
-  const refresh = useCallback((side: Side) => {
-    if (side === "local") { if (localPathRef.current) void goLocal(localPathRef.current); }
-    else if (remotePathRef.current) void goRemote(remotePathRef.current);
-  }, [goLocal, goRemote]);
+  const refresh = useCallback(
+    (side: Side) => {
+      if (side === "local") {
+        if (localPathRef.current) void goLocal(localPathRef.current);
+      } else if (remotePathRef.current) void goRemote(remotePathRef.current);
+    },
+    [goLocal, goRemote],
+  );
   const refreshRef = useRef(refresh);
   refreshRef.current = refresh;
 
@@ -347,22 +383,34 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       if (task.kind === "mkdir") {
         // 目录已经在就算数，接着往里传；真建不了（没权限）才算失败，
         // 不然里面的文件会一个个失败，用户还以为目录是好的
-        const exists = task.dir === "up"
-          ? await invoke<(unknown | null)[]>("sftp_stat", { sessionId, paths: [task.to] }).then((r) => !!r[0]).catch(() => false)
-          : await invoke<(unknown | null)[]>("local_stat", { paths: [task.to] }).then((r) => !!r[0]).catch(() => false);
-        if (!exists) {
+        const [entry] = await invoke<({ isDir: boolean } | null)[]>(task.dir === "up" ? "sftp_stat" : "local_stat", {
+          sessionId,
+          paths: [task.to],
+        });
+        if (entry && !entry.isDir) throw new Error("目标位置已有同名文件");
+        if (!entry) {
           if (task.dir === "up") await invoke("sftp_mkdir", { sessionId, path: task.to });
           else await invoke("local_mkdir", { path: task.to });
         }
       } else if (task.dir === "up") {
         await invoke("sftp_upload", {
-          sessionId, taskId: task.id, localPath: task.from, remotePath: task.to,
-          overwrite: !!task.overwrite, resume: task.resume ?? 0,
+          sessionId,
+          taskId: task.id,
+          localPath: task.from,
+          remotePath: task.to,
+          expected: task.expected,
+          overwrite: !!task.overwrite,
+          resume: task.resume ?? 0,
         });
       } else {
         await invoke("sftp_download", {
-          sessionId, taskId: task.id, remotePath: task.from, localPath: task.to,
-          overwrite: !!task.overwrite, resume: task.resume ?? 0,
+          sessionId,
+          taskId: task.id,
+          remotePath: task.from,
+          localPath: task.to,
+          expected: task.expected,
+          overwrite: !!task.overwrite,
+          resume: task.resume ?? 0,
         });
       }
       patch(task.id, { status: "done" });
@@ -390,12 +438,23 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
     runningRef.current = true;
     try {
       for (;;) {
+        if (!sessionIdRef.current) {
+          listRef.current.forEach((t) => {
+            if (t.status === "wait") {
+              t.status = "fail";
+              t.error = "连接已断开，请重连后重试";
+            }
+          });
+          sync();
+          break;
+        }
         if (cancelRef.current) {
           // 剩下没跑的直接丢掉，跑完的留着给人看
           listRef.current = listRef.current.filter((one) => one.status !== "wait");
           sync();
           break;
         }
+        if (pausedRef.current) break;
         const waiting = listRef.current.filter((one) => one.status === "wait");
         if (waiting.length === 0) break;
 
@@ -424,7 +483,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
   /** 真正下队：到这一步该问的都问过了 */
   const push = (tasks: XferTask[]) => {
     if (tasks.length === 0) return;
-    if (!sessionIdRef.current) { setErr({ message: "连接断了，重连之后再传" }); return; }
+    if (!sessionIdRef.current) {
+      setErr({ message: "连接断了，重连之后再传" });
+      return;
+    }
     listRef.current.push(...tasks);
     sync();
     setQueueOpen(true);
@@ -439,26 +501,80 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
   const enqueue = async (tasks: XferTask[]) => {
     if (tasks.length === 0) return;
     const sessionId = sessionIdRef.current;
-    if (!sessionId) { setErr({ message: "连接断了，重连之后再传" }); return; }
-    const hits = await findConflicts(tasks, sessionId);
-    if (hits.length === 0) { push(tasks); return; }
+    if (!sessionId) {
+      setErr({ message: "连接断了，重连之后再传" });
+      return;
+    }
+    let hits: Conflict[];
+    try {
+      hits = await findConflicts(tasks, sessionId);
+    } catch (e) {
+      fail(e);
+      return;
+    }
+    if (sessionIdRef.current !== sessionId) {
+      fail(new Error("连接已切换，请重新检查"));
+      return;
+    }
+    if (hits.length === 0) {
+      push(tasks);
+      return;
+    }
+    const policy = loadSettings().conflict;
+    if (policy !== "ask" && !production) {
+      const chosen = resolveConflicts(tasks, hits, Object.fromEntries(hits.map((h) => [h.task.id, policy])));
+      if (policy === "skip") setErr({ tone: "info", message: "已按偏好跳过 " + hits.length + " 个冲突文件" });
+      push(chosen);
+      return;
+    }
     setClash({ tasks, hits });
   };
   const enqueueRef = useRef(enqueue);
   enqueueRef.current = enqueue;
 
   /** 取消：排队的丢掉，正在传的也叫停（引擎会把半截文件收干净） */
+  const pause = async (next: boolean) => {
+    const sid = sessionIdRef.current;
+    if (!sid) return;
+    try {
+      await invoke("sftp_pause", { sessionId: sid, paused: next });
+      if (sessionIdRef.current !== sid) return;
+      pausedRef.current = next;
+      setPaused(next);
+      if (!next) void pump();
+    } catch (e) {
+      fail(e);
+    }
+  };
+  useEffect(() => {
+    if (!sessionId) {
+      pausedRef.current = false;
+      setPaused(false);
+      void pump();
+    }
+  }, [sessionId, pump]);
   const cancelQueue = () => {
+    if (pausedRef.current) void pause(false);
     cancelRef.current = true;
     const running = listRef.current.filter((one) => one.status === "run").map((one) => one.id);
-    if (running.length > 0) invoke("sftp_cancel", { taskIds: running }).catch(() => {});
+    if (running.length) void invoke("sftp_cancel", { taskIds: running }).catch(fail);
+    else void pump();
   };
   const clearDone = () => {
     listRef.current = listRef.current.filter((one) => one.status === "wait" || one.status === "run");
     sync();
   };
   const retryFailed = () => {
-    listRef.current.forEach((one) => { if (one.status === "fail") { one.status = "wait"; one.error = undefined; } });
+    if (!sessionIdRef.current) {
+      setErr({ message: "请先重新连接" });
+      return;
+    }
+    listRef.current.forEach((one) => {
+      if (one.status === "fail") {
+        one.status = "wait";
+        one.error = undefined;
+      }
+    });
     sync();
     void pump();
   };
@@ -468,12 +584,30 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
   const liveDone = useMemo(() => live.reduce((sum, one) => sum + one.done, 0), [live]);
   const liveTotal = useMemo(() => live.reduce((sum, one) => sum + one.total, 0), [live]);
 
-  const stats = useMemo(() => ({
-    total: queue.length,
-    done: queue.filter((one) => one.status === "done").length,
-    fail: queue.filter((one) => one.status === "fail").length,
-    left: queue.filter((one) => one.status === "wait" || one.status === "run").length,
-  }), [queue]);
+  useEffect(() => {
+    reportJobs(tabId, {
+      id: tabId,
+      paused,
+      toggle: () => void pause(!paused),
+      tasks: queue,
+      bytes: liveDone,
+      total: liveTotal,
+      cancel: cancelQueue,
+      retry: retryFailed,
+      clear: clearDone,
+    });
+  }, [queue, liveDone, liveTotal, tabId, paused]);
+  useEffect(() => () => reportJobs(tabId), [tabId]);
+
+  const stats = useMemo(
+    () => ({
+      total: queue.length,
+      done: queue.filter((one) => one.status === "done").length,
+      fail: queue.filter((one) => one.status === "fail").length,
+      left: queue.filter((one) => one.status === "wait" || one.status === "run").length,
+    }),
+    [queue],
+  );
 
   // —— 传输入口 ——
   const entriesOf = (side: Side, fallback?: FsEntry): FsEntry[] => {
@@ -489,21 +623,24 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
    * 不在选中里，就只有它自己 —— 跟资源管理器一个规矩。
    * 不这么分的话，「选了 A、B，再点 C 那行的删除」删掉的会是 A、B。
    */
-  const entriesFor = (side: Side, entry: FsEntry): FsEntry[] =>
-    sel[side].includes(entry.path) ? entriesOf(side, entry) : [entry];
+  const entriesFor = (side: Side, entry: FsEntry): FsEntry[] => (sel[side].includes(entry.path) ? entriesOf(side, entry) : [entry]);
 
   const upload = async (entries: FsEntry[]) => {
     if (!remote || entries.length === 0) return;
     try {
       await enqueue(await planUpload(entries, remote.path));
-    } catch (e) { fail(e); }
+    } catch (e) {
+      fail(e);
+    }
   };
 
   const download = async (entries: FsEntry[]) => {
     if (!local || !sessionId || entries.length === 0) return;
     try {
       await enqueue(await planDownload(entries, local.path, sessionId));
-    } catch (e) { fail(e); }
+    } catch (e) {
+      fail(e);
+    }
   };
 
   /**
@@ -516,12 +653,20 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
     if (!from || !to) return;
     // 选中了就同步选中的，没选就整个目录
     const picked = sel[side].length > 0 ? entriesOf(side) : from.entries;
-    if (picked.length === 0) { setErr({ message: "这个目录是空的，没什么可同步的" }); return; }
-    if (!sessionId) { setErr({ message: "连接断了，重连之后再同步" }); return; }
+    if (picked.length === 0) {
+      setErr({ message: "这个目录是空的，没什么可同步的" });
+      return;
+    }
+    if (!sessionId) {
+      setErr({ message: "连接断了，重连之后再同步" });
+      return;
+    }
     try {
       const plan = await planSync(picked, to.path, side === "local" ? "up" : "down", sessionId);
       setSyncPlan({ plan, side, target: to.path });
-    } catch (e) { fail(e); }
+    } catch (e) {
+      fail(e);
+    }
   };
 
   /**
@@ -546,7 +691,7 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       const under = document.elementFromPoint(e.clientX, e.clientY) as HTMLElement | null;
       const paneSide = (under?.closest("[data-side]") as HTMLElement | null)?.dataset.side as Side | undefined;
       const to = paneSide && paneSide !== held.from ? paneSide : null;
-      const dir = to ? (under?.closest("[data-dir]") as HTMLElement | null)?.dataset.dir ?? null : null;
+      const dir = to ? ((under?.closest("[data-dir]") as HTMLElement | null)?.dataset.dir ?? null) : null;
       hoverRef.current = { to, dir };
       setDrag({ from: held.from, count: held.entries.length, x: e.clientX, y: e.clientY, to, dir });
     };
@@ -570,7 +715,9 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       hoverRef.current = { to: null, dir: null };
       setDrag(null);
     };
-    const onEsc = (ev: KeyboardEvent) => { if (ev.key === "Escape") abort(); };
+    const onEsc = (ev: KeyboardEvent) => {
+      if (ev.key === "Escape") abort();
+    };
 
     window.addEventListener("mousemove", move);
     window.addEventListener("mouseup", up);
@@ -606,12 +753,21 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
         setSel((old) => ({ ...old, [side]: [] }));
         return;
       }
-      if (e.key === "Delete" && picked.length) { e.preventDefault(); remove(side, picked); return; }
-      if (e.key === "F2" && picked.length === 1) { e.preventDefault(); rename(side, picked[0]); return; }
+      if (e.key === "Delete" && picked.length) {
+        e.preventDefault();
+        remove(side, picked);
+        return;
+      }
+      if (e.key === "F2" && picked.length === 1) {
+        e.preventDefault();
+        rename(side, picked[0]);
+        return;
+      }
       if (e.key === "Backspace") {
         e.preventDefault();
-        if (side === "local") { if (listing.parent) void goLocal(listing.parent); }
-        else void goRemote(listing.parent ?? parentRemote(listing.path));
+        if (side === "local") {
+          if (listing.parent) void goLocal(listing.parent);
+        } else void goRemote(listing.parent ?? parentRemote(listing.path));
         return;
       }
       if (mod && e.key.toLowerCase() === "a") {
@@ -636,7 +792,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
         const held = clipRef.current;
         if (!held) return;
         // 同一栏：就地复制或移动；对面那栏：传过去
-        if (held.side === side) { void pasteHere(side, held); return; }
+        if (held.side === side) {
+          void pasteHere(side, held);
+          return;
+        }
         void pasteOver(side, held);
         return;
       }
@@ -654,7 +813,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
         const host = remotePaneRef.current;
         if (!host || !host.offsetParent || !readyRef.current.active) return;
         const p = event.payload as { type: string; paths?: string[]; position?: { x: number; y: number } };
-        if (p.type === "leave") { setDropping(null); return; }
+        if (p.type === "leave") {
+          setDropping(null);
+          return;
+        }
         const rect = host.getBoundingClientRect();
         const scale = window.devicePixelRatio || 1;
         const x = (p.position?.x ?? -1) / scale;
@@ -664,8 +826,13 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
         if (p.type === "drop") {
           setDropping(null);
           if (!inside) return;
-          if (!dir) { setErr({ message: "连接不在了，重连后再拖" }); return; }
-          planDroppedPaths(p.paths ?? [], dir).then((tasks) => enqueueRef.current(tasks)).catch(fail);
+          if (!dir) {
+            setErr({ message: "连接不在了，重连后再拖" });
+            return;
+          }
+          planDroppedPaths(p.paths ?? [], dir)
+            .then((tasks) => enqueueRef.current(tasks))
+            .catch(fail);
           return;
         }
         setDropping(inside ? (dir ? "ok" : "busy") : null);
@@ -675,7 +842,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
         else un = fn;
       })
       .catch(() => {});
-    return () => { dead = true; un?.(); };
+    return () => {
+      dead = true;
+      un?.();
+    };
     // 监听只挂一次；enqueue 每次渲染都新建，所以经 enqueueRef 取最新的那个
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -700,12 +870,17 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       confirmText: "建",
       onConfirm: async (name) => {
         const why = badName(name);
-        if (why) { setErr({ message: why }); return; }
+        if (why) {
+          setErr({ message: why });
+          return;
+        }
         try {
           if (side === "local") await invoke("local_mkdir", { path: await invoke<string>("local_join", { dir: listing.path, name }) });
           else await invoke("sftp_mkdir", { sessionId, path: joinRemote(listing.path, name) });
           refresh(side);
-        } catch (e) { fail(e); }
+        } catch (e) {
+          fail(e);
+        }
       },
     });
   };
@@ -720,7 +895,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       confirmText: "建",
       onConfirm: async (name) => {
         const why = badName(name);
-        if (why) { setErr({ message: why }); return; }
+        if (why) {
+          setErr({ message: why });
+          return;
+        }
         try {
           let path: string;
           if (side === "local") {
@@ -732,7 +910,9 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
           }
           refresh(side);
           onEditFile(side, path);
-        } catch (e) { fail(e); }
+        } catch (e) {
+          fail(e);
+        }
       },
     });
   };
@@ -748,7 +928,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       onConfirm: async (name) => {
         if (name === entry.name) return;
         const why = badName(name);
-        if (why) { setErr({ message: why }); return; }
+        if (why) {
+          setErr({ message: why });
+          return;
+        }
         try {
           if (side === "local") {
             const to = await invoke<string>("local_join", { dir: listing.path, name });
@@ -757,7 +940,9 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
             await invoke("sftp_rename", { sessionId, from: entry.path, to: joinRemote(listing.path, name) });
           }
           refresh(side);
-        } catch (e) { fail(e); }
+        } catch (e) {
+          fail(e);
+        }
       },
     });
   };
@@ -768,9 +953,7 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
     setDialog({
       side,
       title: many ? `删除选中的 ${entries.length} 项` : `删除「${entries[0].name}」`,
-      message: entries.some((one) => one.kind === "dir")
-        ? "目录连里面的东西一起删，删了找不回来。"
-        : "删了找不回来。",
+      message: entries.some((one) => one.kind === "dir") ? "目录连里面的东西一起删，删了找不回来。" : "删了找不回来。",
       confirmText: "删",
       danger: true,
       onConfirm: async () => {
@@ -825,7 +1008,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
   const pasteHere = async (side: Side, held: { entries: FsEntry[]; cut: boolean }) => {
     const listing = side === "local" ? local : remote;
     if (!listing) return;
-    if (side === "remote" && !sessionId) { setErr({ message: "连接断了，重连之后再操作" }); return; }
+    if (side === "remote" && !sessionId) {
+      setErr({ message: "连接断了，重连之后再操作" });
+      return;
+    }
 
     const bad: string[] = [];
     for (let i = 0; i < held.entries.length; i += 1) {
@@ -841,9 +1027,10 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       }
       try {
         if (held.cut) {
-          const to = side === "local"
-            ? await invoke<string>("local_join", { dir: listing.path, name: entry.name })
-            : joinRemote(listing.path, entry.name);
+          const to =
+            side === "local"
+              ? await invoke<string>("local_join", { dir: listing.path, name: entry.name })
+              : joinRemote(listing.path, entry.name);
           if (to === entry.path) continue; // 原地不动，不用折腾
           if (side === "local") await invoke("local_rename", { from: entry.path, to });
           else await invoke("sftp_rename", { sessionId, from: entry.path, to });
@@ -869,7 +1056,9 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
     try {
       await invoke("sftp_chmod", { sessionId, path: entry.path, mode });
       refresh("remote");
-    } catch (e) { fail(e); }
+    } catch (e) {
+      fail(e);
+    }
   };
 
   // —— 收藏目录 ——
@@ -937,62 +1126,93 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
     if (side === "remote" && !many) {
       items.push({ label: "改权限", hint: fmtMode(entry.mode) || "chmod", onClick: () => setChmodTarget({ entry, side }) });
     }
-    items.push({ label: many ? "复制这些路径" : "复制完整路径", onClick: () => void copyText(picked.map((one) => one.path).join("\n")) });
+    items.push({
+      label: many ? "复制这些路径" : "复制完整路径",
+      onClick: () => void copyText(picked.map((one) => one.path).join("\n")),
+    });
     items.push(null);
-    items.push({ label: many ? `删除这 ${picked.length} 项` : "删除", hint: "Del", danger: true, onClick: () => remove(side, picked) });
+    items.push({
+      label: many ? `删除这 ${picked.length} 项` : "删除",
+      hint: "Del",
+      danger: true,
+      onClick: () => remove(side, picked),
+    });
     setMenu(menuAt(e, items));
   };
 
   const paneMenu = (side: Side, e: React.MouseEvent) => {
     const listing = side === "local" ? local : remote;
-    setMenu(menuAt(e, [
-      { label: "刷新", onClick: () => refresh(side) },
-      {
-        label: "全选",
-        hint: "Ctrl+A",
-        onClick: () => {
-          const all = (side === "local" ? local : remote)?.entries.map((one) => one.path) ?? [];
-          setSel((old) => ({ ...old, [side]: all }));
+    setMenu(
+      menuAt(e, [
+        { label: "刷新", onClick: () => refresh(side) },
+        {
+          label: "全选",
+          hint: "Ctrl+A",
+          onClick: () => {
+            const all = (side === "local" ? local : remote)?.entries.map((one) => one.path) ?? [];
+            setSel((old) => ({ ...old, [side]: all }));
+          },
         },
-      },
-      {
-        label: "上级目录",
-        hint: "Backspace",
-        disabled: !listing?.parent,
-        onClick: () => (side === "local"
-          ? listing?.parent && goLocal(listing.parent)
-          : listing && goRemote(listing.parent ?? parentRemote(listing.path))),
-      },
-      null,
-      ...(clipRef.current
-        ? [{
-            label: clipRef.current.side === side
-              ? `粘贴到这儿（${clipRef.current.entries.length} 项${clipRef.current.cut ? "，移动" : ""}）`
-              : `从对面传过来（${clipRef.current.entries.length} 项）`,
-            // 跨栏的剪切在这儿先把话说清楚，别等用户点完才发现源文件还在
-            hint: clipRef.current.side === side ? "Ctrl+V" : clipRef.current.cut ? "只传不删" : "Ctrl+V",
-            onClick: () => {
-              const held = clipRef.current;
-              if (!held) return;
-              if (held.side === side) void pasteHere(side, held);
-              else void pasteOver(side, held);
-            },
-          }]
-        : []),
-      { label: "新建文件", hint: "建完就打开", onClick: () => touch(side) },
-      { label: "新建目录", onClick: () => mkdir(side) },
-      { label: "收藏这个目录", onClick: () => addMark(side) },
-      { label: "复制当前路径", onClick: () => void copyText(listing?.path ?? "") },
-    ]));
+        {
+          label: "上级目录",
+          hint: "Backspace",
+          disabled: !listing?.parent,
+          onClick: () =>
+            side === "local"
+              ? listing?.parent && goLocal(listing.parent)
+              : listing && goRemote(listing.parent ?? parentRemote(listing.path)),
+        },
+        null,
+        ...(clipRef.current
+          ? [
+              {
+                label:
+                  clipRef.current.side === side
+                    ? `粘贴到这儿（${clipRef.current.entries.length} 项${clipRef.current.cut ? "，移动" : ""}）`
+                    : `从对面传过来（${clipRef.current.entries.length} 项）`,
+                // 跨栏的剪切在这儿先把话说清楚，别等用户点完才发现源文件还在
+                hint: clipRef.current.side === side ? "Ctrl+V" : clipRef.current.cut ? "只传不删" : "Ctrl+V",
+                onClick: () => {
+                  const held = clipRef.current;
+                  if (!held) return;
+                  if (held.side === side) void pasteHere(side, held);
+                  else void pasteOver(side, held);
+                },
+              },
+            ]
+          : []),
+        { label: "新建文件", hint: "建完就打开", onClick: () => touch(side) },
+        { label: "新建目录", onClick: () => mkdir(side) },
+        { label: "收藏这个目录", onClick: () => addMark(side) },
+        { label: "复制当前路径", onClick: () => void copyText(listing?.path ?? "") },
+      ]),
+    );
   };
 
   return (
     <div className={`sftp ${sessionId ? "" : "offline"}`}>
-      {!sessionId && (
-        <div className="sftp-offline">
-          连接断了 · 远程这一栏先冻在这儿，队列也留着；回终端页重连之后接着用
-        </div>
-      )}
+      <div className="file-actions">
+        <b>文件管理器</b>
+        <button
+          className="studio-btn"
+          disabled={!sessionId || !remote || !sel.local.length}
+          onClick={() => void upload(entriesOf("local"))}
+        >
+          ↑ 上传{sel.local.length ? " " + sel.local.length : ""}
+        </button>
+        <button
+          className="studio-btn"
+          disabled={!sessionId || !local || !sel.remote.length}
+          onClick={() => void download(entriesOf("remote"))}
+        >
+          ↓ 下载{sel.remote.length ? " " + sel.remote.length : ""}
+        </button>
+        <span className="foot-spacer" />
+        <button className="studio-btn" disabled={!sessionId || !local || !remote} onClick={() => void sync2(focusSide)}>
+          预览同步 · {focusSide === "local" ? "本地 → 远程" : "远程 → 本地"}
+        </button>
+      </div>
+      {!sessionId && <div className="sftp-offline">连接断了 · 远程这一栏先冻在这儿，队列也留着；回终端页重连之后接着用</div>}
 
       <FilePane
         side="local"
@@ -1078,7 +1298,9 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
           {busy ? (
             <>
               <span className="spin" />
-              <span className="xfer-name">{busy.text} · {busy.name}</span>
+              <span className="xfer-name">
+                {busy.text} · {busy.name}
+              </span>
             </>
           ) : stats.total > 0 ? (
             <>
@@ -1097,7 +1319,9 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
                   <span className="xfer-bar">
                     <i style={{ width: `${liveTotal ? Math.min(100, (liveDone / liveTotal) * 100) : 100}%` }} />
                   </span>
-                  <span className="xfer-num">{fmtSize(liveDone)} / {fmtSize(liveTotal)}</span>
+                  <span className="xfer-num">
+                    {fmtSize(liveDone)} / {fmtSize(liveTotal)}
+                  </span>
                   {rate && rate.speed > 0 && (
                     <span className="xfer-rate">
                       {fmtSize(rate.speed)}/s
@@ -1109,11 +1333,29 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
                 <span className="xfer-name">{stats.left > 0 ? `还剩 ${stats.left} 个` : "都传完了"}</span>
               )}
               <span className="foot-spacer" />
-              {stats.fail > 0 && <button className="xfer-act" type="button" onClick={retryFailed}>重试失败</button>}
+              {stats.left > 0 && (
+                <button className="xfer-act" onClick={() => void pause(!paused)}>
+                  {paused ? "继续" : "暂停"}
+                </button>
+              )}
+              {stats.fail > 0 && (
+                <button className="xfer-act" type="button" onClick={retryFailed}>
+                  重试失败
+                </button>
+              )}
               {stats.left > 0 ? (
-                <button className="xfer-act" type="button" onClick={cancelQueue} title="排队的丢掉，正在传的也叫停（半截文件由引擎收干净）">取消</button>
+                <button
+                  className="xfer-act"
+                  type="button"
+                  onClick={cancelQueue}
+                  title="排队的丢掉，正在传的也叫停（半截文件由引擎收干净）"
+                >
+                  取消
+                </button>
               ) : (
-                <button className="xfer-act" type="button" onClick={clearDone}>清空</button>
+                <button className="xfer-act" type="button" onClick={clearDone}>
+                  清空
+                </button>
               )}
             </>
           ) : null}
@@ -1132,10 +1374,7 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
               <span className="xfer-row-name">{task.name}</span>
               <span className="xfer-row-size">{task.kind === "file" ? fmtSize(task.size) : "目录"}</span>
               <span className="xfer-row-state">
-                {task.status === "done" ? "已完成"
-                  : task.status === "run" ? "传输中"
-                  : task.status === "fail" ? "失败"
-                  : "排队中"}
+                {task.status === "done" ? "已完成" : task.status === "run" ? "传输中" : task.status === "fail" ? "失败" : "排队中"}
               </span>
             </div>
           ))}
@@ -1146,11 +1385,7 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
       {drag && (
         <div className="drag-chip" style={{ left: drag.x + 14, top: drag.y + 14 }}>
           {drag.count} 项
-          {drag.to
-            ? drag.dir
-              ? ` → 放进 ${baseName(drag.dir)}/`
-              : drag.to === "remote" ? " → 上传" : " → 下载"
-            : " · 拖到对面那栏"}
+          {drag.to ? (drag.dir ? ` → 放进 ${baseName(drag.dir)}/` : drag.to === "remote" ? " → 上传" : " → 下载") : " · 拖到对面那栏"}
         </div>
       )}
 
@@ -1176,9 +1411,13 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
 
       {clash && (
         <ClashDialog
+          production={production}
           tasks={clash.tasks}
           hits={clash.hits}
-          onDecide={(tasks) => { setClash(null); push(tasks); }}
+          onDecide={(tasks) => {
+            setClash(null);
+            push(tasks);
+          }}
           onClose={() => setClash(null)}
         />
       )}
@@ -1193,23 +1432,35 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
               </button>
             </div>
             <div className="modal-body">
-              <p className="dialog-msg">目标目录：<code>{syncPlan.target}</code></p>
-              <div className="sync-nums">
-                <span className="sync-num new"><b>{syncPlan.plan.fresh}</b>新增</span>
-                <span className="sync-num up"><b>{syncPlan.plan.changed}</b>更新</span>
-                <span className="sync-num same"><b>{syncPlan.plan.same}</b>已一致，跳过</span>
-              </div>
-              <p className="page-meta">
-                只往对面推，不删对面多出来的东西。判断依据是大小和修改时间 —— 大小一样、对面又不比这边旧，就当一致。
+              <p className="dialog-msg">
+                目标目录：<code>{syncPlan.target}</code>
               </p>
+              <div className="sync-nums">
+                <span className="sync-num new">
+                  <b>{syncPlan.plan.fresh}</b>新增
+                </span>
+                <span className="sync-num up">
+                  <b>{syncPlan.plan.changed}</b>待核对
+                </span>
+                <span className="sync-num same">
+                  <b>{syncPlan.plan.same}</b>已一致，跳过
+                </span>
+              </div>
+              <p className="page-meta">只往对面推，不删对面多出来的东西。大小与修改时间都相同才跳过。同名文件会按冲突偏好处理。</p>
             </div>
             <div className="modal-foot">
-              <button className="btn-ghost" type="button" onClick={() => setSyncPlan(null)}>取消</button>
+              <button className="btn-ghost" type="button" onClick={() => setSyncPlan(null)}>
+                取消
+              </button>
               <button
                 className="btn-primary"
                 type="button"
                 disabled={syncPlan.plan.fresh + syncPlan.plan.changed === 0}
-                onClick={() => { const list = syncPlan.plan.tasks; setSyncPlan(null); push(list); }}
+                onClick={() => {
+                  const list = syncPlan.plan.tasks;
+                  setSyncPlan(null);
+                  void enqueue(list);
+                }}
               >
                 {syncPlan.plan.fresh + syncPlan.plan.changed === 0
                   ? "已经是一致的"
@@ -1226,6 +1477,7 @@ export function SftpPanel({ sessionId, connId, active, lanes, onActivity, onEdit
 }
 
 interface ClashDialogProps {
+  production: boolean;
   tasks: XferTask[];
   hits: Conflict[];
   onDecide: (tasks: XferTask[]) => void;
@@ -1236,80 +1488,86 @@ interface ClashDialogProps {
  * 覆盖确认：目标位置已经有同名文件时，把「要传的」和「已经在的」摆在一起，
  * 让用户自己看大小和时间再决定。默认什么都不做 —— 传输覆盖是不可撤销的。
  */
-function ClashDialog({ tasks, hits, onDecide, onClose }: ClashDialogProps) {
-  const clashing = new Set(hits.map((one) => one.task.id));
-  // 目标比源小 = 上次多半传了一半断了，这些可以接着传
-  const resumable = new Map(
-    hits.filter(({ task, existing }) => existing.size > 0 && existing.size < task.size)
-      .map(({ task, existing }) => [task.id, existing.size]),
-  );
-
-  // 全覆盖：冲突的那些盖掉，其余照传
-  const overwriteAll = () =>
-    onDecide(tasks.map((one) => (clashing.has(one.id) ? { ...one, overwrite: true } : one)));
-
-  // 续传：能接着传的从断点接着传，接不上的（目标比源还大）就覆盖
-  const resumeAll = () =>
-    onDecide(
-      tasks.map((one) =>
-        clashing.has(one.id)
-          ? resumable.has(one.id)
-            ? { ...one, resume: resumable.get(one.id) }
-            : { ...one, overwrite: true }
-          : one,
-      ),
-    );
-
-  // 全跳过：冲突的文件直接不传，目录任务留着（里面可能还有新文件）
-  const skipAll = () => onDecide(tasks.filter((one) => !clashing.has(one.id)));
-
-  const rest = tasks.filter((one) => one.kind === "file").length - hits.length;
-
+function ClashDialog({ production, tasks, hits, onDecide, onClose }: ClashDialogProps) {
+  const [confirm, ask] = useState<string>();
+  const [choices, set] = useState<Record<string, Choice>>({});
+  const plan = resolveConflicts(tasks, hits, choices);
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
+    <div className="modal-backdrop">
       <div className="modal wide">
+        {confirm && (
+          <Dialog
+            title="确认覆盖生产环境文件？"
+            message={hits.find((h) => h.task.id === confirm)?.task.to || ""}
+            confirmText="只覆盖这个文件"
+            danger
+            onConfirm={() => {
+              set({ ...choices, [confirm]: "overwrite" });
+              ask(undefined);
+            }}
+            onClose={() => ask(undefined)}
+          />
+        )}
         <div className="modal-head">
-          <h3>目标位置已经有 {hits.length} 个同名文件</h3>
-          <button className="icon-btn sm" type="button" onClick={onClose} aria-label="关闭" title="关闭">
-            <IconX size={15} />
+          <h3>检查 {hits.length} 处同名文件</h3>
+          <button className="icon-btn sm" onClick={onClose}>
+            <IconX />
           </button>
         </div>
         <div className="modal-body clash-body">
-          <p className="dialog-msg">覆盖了就找不回来了。看一眼是不是要盖的那个：</p>
-          <div className="clash-cols">
-            <span />
-            <span>要传过去的</span>
-            <span>已经在那儿的</span>
-          </div>
+          <p className="dialog-msg">默认跳过冲突项。续传前逐字节核对前缀，校验失败会保留原件。</p>
           {hits.map(({ task, existing }) => (
             <div className="clash-row" key={task.id}>
-              <span className="clash-name" title={task.to}>{task.name}</span>
-              <span className="clash-side">
-                {fmtSize(task.size)}
-                <small>{task.dir === "up" ? "本地" : "远程"}</small>
-              </span>
-              <span className="clash-side old">
-                {fmtSize(existing.size)}
-                <small>
-                  {resumable.has(task.id)
-                    ? `传了一半 · 可续传`
-                    : fmtMtime(existing.mtime) || "时间未知"}
+              <span className="clash-name" title={task.to}>
+                {task.name}
+                <small style={{ display: "block" }}>
+                  {fmtSize(task.size)} · {fmtMtime(task.mtime)}
                 </small>
               </span>
+              <span className="clash-side old">
+                目标 {fmtSize(existing.size)}
+                <small>
+                  {existing.mtime > task.mtime ? "目标更新 · " : ""}
+                  {fmtMtime(existing.mtime)}
+                </small>
+              </span>
+              <select
+                aria-label={task.name}
+                value={choices[task.id] || "skip"}
+                onChange={(e) =>
+                  production && e.target.value === "overwrite"
+                    ? ask(task.id)
+                    : set({ ...choices, [task.id]: e.target.value as Choice })
+                }
+              >
+                <option value="skip">跳过</option>
+                <option value="copy">另存副本</option>
+                {existing.size > 0 && existing.size < task.size && <option value="resume">校验续传</option>}
+                <option value="overwrite">确认覆盖</option>
+              </select>
             </div>
           ))}
-          {rest > 0 && <p className="page-meta">另外 {rest} 个文件不冲突，照传。</p>}
         </div>
         <div className="modal-foot">
-          <button className="btn-ghost" type="button" onClick={onClose}>算了，都不传</button>
-          <button className="btn-ghost" type="button" onClick={skipAll}>跳过这些，传其余的</button>
-          {resumable.size > 0 && (
-            <button className="btn-ghost" type="button" onClick={resumeAll} title="从上次断掉的地方接着传">
-              续传 {resumable.size} 个
-            </button>
-          )}
-          <button className="btn-primary danger" type="button" onClick={overwriteAll}>
-            覆盖这 {hits.length} 个
+          <button className="btn-ghost" onClick={onClose}>
+            取消
+          </button>
+          <button
+            className="btn-ghost"
+            onClick={() =>
+              set(
+                Object.fromEntries(
+                  hits
+                    .filter(({ task, existing }) => existing.size > 0 && existing.size < task.size)
+                    .map((h) => [h.task.id, "resume"]),
+                ),
+              )
+            }
+          >
+            只续传可校验项
+          </button>
+          <button className="btn-primary" disabled={!plan.length} onClick={() => onDecide(plan)}>
+            传输 {plan.length} 项
           </button>
         </div>
       </div>
@@ -1380,7 +1638,10 @@ function FilePane(props: FilePaneProps) {
     const list = history.current;
     const arrived = goingBack.current === path;
     goingBack.current = null;
-    if (arrived) { list.pop(); return; }
+    if (arrived) {
+      list.pop();
+      return;
+    }
     if (list[list.length - 1] !== path) list.push(path);
     if (list.length > 40) list.shift();
   }, [path]);
@@ -1433,7 +1694,9 @@ function FilePane(props: FilePaneProps) {
   }, []);
 
   // 目录换了就回到顶上，别停在上一个目录的滚动位置
-  useEffect(() => { listBoxRef.current?.scrollTo({ top: 0 }); }, [path]);
+  useEffect(() => {
+    listBoxRef.current?.scrollTo({ top: 0 });
+  }, [path]);
 
   const window_ = useMemo(() => {
     const total = entries.shown.length;
@@ -1501,8 +1764,13 @@ function FilePane(props: FilePaneProps) {
       window.removeEventListener("keydown", onEsc);
     };
     // 切走窗口（截图、Alt+Tab）收不到 mouseup，得靠 blur 兜底，不然框会一直挂着
-    function abort() { setBand(null); cleanup(); }
-    function onEsc(ev: KeyboardEvent) { if (ev.key === "Escape") abort(); }
+    function abort() {
+      setBand(null);
+      cleanup();
+    }
+    function onEsc(ev: KeyboardEvent) {
+      if (ev.key === "Escape") abort();
+    }
     const up = () => {
       setBand(null);
       // 点一下空白（没拖出框）= 取消选择；按着 Ctrl 点则保留原选
@@ -1554,13 +1822,40 @@ function FilePane(props: FilePaneProps) {
         }
       };
 
-      if (e.key === "ArrowDown") { e.preventDefault(); goTo(at < 0 ? 0 : at + 1, e.shiftKey); return; }
-      if (e.key === "ArrowUp") { e.preventDefault(); goTo(at < 0 ? list.length - 1 : at - 1, e.shiftKey); return; }
-      if (e.key === "Home") { e.preventDefault(); goTo(0, e.shiftKey); return; }
-      if (e.key === "End") { e.preventDefault(); goTo(list.length - 1, e.shiftKey); return; }
-      if (e.key === "PageDown") { e.preventDefault(); goTo((at < 0 ? 0 : at) + 12, e.shiftKey); return; }
-      if (e.key === "PageUp") { e.preventDefault(); goTo((at < 0 ? 0 : at) - 12, e.shiftKey); return; }
-      if (e.key === "Enter" && at >= 0 && list[at]) { e.preventDefault(); props.onEnter(list[at]); }
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        goTo(at < 0 ? 0 : at + 1, e.shiftKey);
+        return;
+      }
+      if (e.key === "ArrowUp") {
+        e.preventDefault();
+        goTo(at < 0 ? list.length - 1 : at - 1, e.shiftKey);
+        return;
+      }
+      if (e.key === "Home") {
+        e.preventDefault();
+        goTo(0, e.shiftKey);
+        return;
+      }
+      if (e.key === "End") {
+        e.preventDefault();
+        goTo(list.length - 1, e.shiftKey);
+        return;
+      }
+      if (e.key === "PageDown") {
+        e.preventDefault();
+        goTo((at < 0 ? 0 : at) + 12, e.shiftKey);
+        return;
+      }
+      if (e.key === "PageUp") {
+        e.preventDefault();
+        goTo((at < 0 ? 0 : at) - 12, e.shiftKey);
+        return;
+      }
+      if (e.key === "Enter" && at >= 0 && list[at]) {
+        e.preventDefault();
+        props.onEnter(list[at]);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -1571,7 +1866,10 @@ function FilePane(props: FilePaneProps) {
 
   const known = new Set([...places.map((one) => one.path), ...marks.map((one) => one.path)]);
   const recent = [...new Set([...history.current].reverse())].filter((one) => one !== path && !known.has(one)).slice(0, 4);
-  const jump = (target: string) => { setMenuOpen(false); props.onGo(target); };
+  const jump = (target: string) => {
+    setMenuOpen(false);
+    props.onGo(target);
+  };
 
   return (
     <section
@@ -1611,7 +1909,10 @@ function FilePane(props: FilePaneProps) {
               onBlur={() => setTyping(null)}
               onKeyDown={(e) => {
                 if (e.key === "Escape") setTyping(null);
-                if (e.key === "Enter" && !e.nativeEvent.isComposing) { props.onGo(typing); setTyping(null); }
+                if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+                  props.onGo(typing);
+                  setTyping(null);
+                }
               }}
             />
           )}
@@ -1625,7 +1926,13 @@ function FilePane(props: FilePaneProps) {
                     <div className="menu-sec">{side === "local" ? "此电脑" : "常去的地方"}</div>
                     {places.map((place) => (
                       <button className="menu-row" type="button" key={place.path} onClick={() => jump(place.path)}>
-                        {place.kind === "drive" ? <IconDrive size={13} /> : place.kind === "home" ? <IconHome size={13} /> : <IconFiles size={13} />}
+                        {place.kind === "drive" ? (
+                          <IconDrive size={13} />
+                        ) : place.kind === "home" ? (
+                          <IconHome size={13} />
+                        ) : (
+                          <IconFiles size={13} />
+                        )}
                         {place.label}
                         <small>{place.path}</small>
                       </button>
@@ -1636,7 +1943,8 @@ function FilePane(props: FilePaneProps) {
                 <div className="menu-sec">当前路径各级</div>
                 {crumbs(listing?.path ?? "").map((crumb) => (
                   <button className="menu-row" type="button" key={crumb.path} onClick={() => jump(crumb.path)}>
-                    <IconFiles size={13} />{crumb.label}
+                    <IconFiles size={13} />
+                    {crumb.label}
                     <small>{crumb.path}</small>
                   </button>
                 ))}
@@ -1646,7 +1954,8 @@ function FilePane(props: FilePaneProps) {
                     <div className="menu-sec">最近去过</div>
                     {recent.map((one) => (
                       <button className="menu-row" type="button" key={one} onClick={() => jump(one)}>
-                        <IconArrowLeft size={13} />{baseName(one) || one}
+                        <IconArrowLeft size={13} />
+                        {baseName(one) || one}
                         <small>{one}</small>
                       </button>
                     ))}
@@ -1658,7 +1967,8 @@ function FilePane(props: FilePaneProps) {
                     <div className="menu-sec">收藏</div>
                     {marks.map((mark) => (
                       <button className="menu-row" type="button" key={mark.id} onClick={() => jump(mark.path)}>
-                        <IconStar size={13} />{mark.label}
+                        <IconStar size={13} />
+                        {mark.label}
                         <small>{mark.path}</small>
                       </button>
                     ))}
@@ -1666,7 +1976,13 @@ function FilePane(props: FilePaneProps) {
                 )}
 
                 <div className="menu-foot">
-                  <button type="button" onClick={() => { setMenuOpen(false); setTyping(listing?.path ?? ""); }}>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      setTyping(listing?.path ?? "");
+                    }}
+                  >
                     手动输入路径
                   </button>
                 </div>
@@ -1693,10 +2009,18 @@ function FilePane(props: FilePaneProps) {
           >
             <IconSync size={14} />
           </button>
-          <button type="button" title="刷新" aria-label="刷新" onClick={props.onRefresh}><IconRefresh size={14} /></button>
-          <button type="button" title="在这里新建文件" aria-label="新建文件" onClick={props.onTouch}><IconFilePlus size={14} /></button>
-          <button type="button" title="在这里新建目录" aria-label="新建目录" onClick={props.onMkdir}><IconFolderPlus size={14} /></button>
-          <button type="button" title="收藏当前目录" aria-label="收藏当前目录" onClick={props.onAddMark}><IconStar size={14} /></button>
+          <button type="button" title="刷新" aria-label="刷新" onClick={props.onRefresh}>
+            <IconRefresh size={14} />
+          </button>
+          <button type="button" title="在这里新建文件" aria-label="新建文件" onClick={props.onTouch}>
+            <IconFilePlus size={14} />
+          </button>
+          <button type="button" title="在这里新建目录" aria-label="新建目录" onClick={props.onMkdir}>
+            <IconFolderPlus size={14} />
+          </button>
+          <button type="button" title="收藏当前目录" aria-label="收藏当前目录" onClick={props.onAddMark}>
+            <IconStar size={14} />
+          </button>
           <button
             type="button"
             className={showHidden ? "on" : ""}
@@ -1719,7 +2043,9 @@ function FilePane(props: FilePaneProps) {
             onChange={(e) => setFilter(e.target.value)}
             onKeyDown={(e) => e.key === "Escape" && setFilter(null)}
           />
-          <button type="button" title="收起（Esc）" onClick={() => setFilter(null)}><IconX size={12} /></button>
+          <button type="button" title="收起（Esc）" onClick={() => setFilter(null)}>
+            <IconX size={12} />
+          </button>
         </div>
       )}
 
@@ -1728,9 +2054,16 @@ function FilePane(props: FilePaneProps) {
           {marks.map((mark) => (
             <span className="fs-mark" key={mark.id}>
               <button type="button" title={`去 ${mark.path}`} onClick={() => props.onGo(mark.path)}>
-                <IconStar size={11} />{mark.label}
+                <IconStar size={11} />
+                {mark.label}
               </button>
-              <button className="fs-mark-x" type="button" aria-label="取消收藏" title="取消收藏" onClick={() => props.onDropMark(mark)}>
+              <button
+                className="fs-mark-x"
+                type="button"
+                aria-label="取消收藏"
+                title="取消收藏"
+                onClick={() => props.onDropMark(mark)}
+              >
                 <IconX size={10} />
               </button>
             </span>
@@ -1739,11 +2072,24 @@ function FilePane(props: FilePaneProps) {
       )}
 
       <div className="fs-cols">
+        <input
+          type="checkbox"
+          aria-label={title + "全选"}
+          disabled={!entries.shown.length}
+          checked={!!entries.shown.length && entries.shown.every((e) => selected.includes(e.path))}
+          onChange={(e) => props.onSelect(e.target.checked ? entries.shown.map((e) => e.path) : [])}
+        />
         <span />
-        <button type="button" title="按名字排序" onClick={() => toggleSort("name")}>名称{arrow("name")}</button>
-        <button type="button" title="按大小排序" onClick={() => toggleSort("size")}>大小{arrow("size")}</button>
+        <button type="button" title="按名字排序" onClick={() => toggleSort("name")}>
+          名称{arrow("name")}
+        </button>
+        <button type="button" title="按大小排序" onClick={() => toggleSort("size")}>
+          大小{arrow("size")}
+        </button>
         <span>权限</span>
-        <button type="button" title="按修改时间排序" onClick={() => toggleSort("mtime")}>修改时间{arrow("mtime")}</button>
+        <button type="button" title="按修改时间排序" onClick={() => toggleSort("mtime")}>
+          修改时间{arrow("mtime")}
+        </button>
       </div>
 
       <div
@@ -1766,7 +2112,9 @@ function FilePane(props: FilePaneProps) {
                 onClick={props.onUp}
                 onKeyDown={(e) => e.key === "Enter" && props.onUp()}
               >
-                <span className="fs-icon dir"><IconCornerUp size={14} /></span>
+                <span className="fs-icon dir">
+                  <IconCornerUp size={14} />
+                </span>
                 <span className="fs-name">..</span>
                 <span className="fs-size" />
                 <span className="fs-mode" />
@@ -1776,67 +2124,115 @@ function FilePane(props: FilePaneProps) {
 
             {entries.shown.length === 0 ? (
               <p className="fs-empty">
-                {filter ? "这个目录里没有名字带这串的。" : entries.hidden > 0 ? `只有 ${entries.hidden} 个隐藏项，点眼睛看。` : "空目录。"}
+                {filter
+                  ? "这个目录里没有名字带这串的。"
+                  : entries.hidden > 0
+                    ? `只有 ${entries.hidden} 个隐藏项，点眼睛看。`
+                    : "空目录。"}
               </p>
             ) : (
               <>
-              {window_.padTop > 0 && <div style={{ height: window_.padTop }} />}
-              {entries.shown.slice(window_.from, window_.to).map((entry, offset) => {
-                const index = window_.from + offset;
-                return (
-                <div
-                  key={entry.path}
-                  className={`fs-row ${selected.includes(entry.path) ? "on" : ""} ${dropDir === entry.path ? "drop-here" : ""}`}
-                  role="button"
-                  tabIndex={0}
-                  title={entry.kind === "dir" ? `${entry.name} —— 双击进入` : `${entry.name} —— 双击用编辑器打开`}
-                  data-path={entry.path}
-                  data-dir={entry.kind === "dir" ? entry.path : undefined}
-                  onMouseDown={(e) => {
-                    // Shift / Ctrl 点会顺带选中一片文字，拦掉
-                    if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault();
-                    props.onRowMouseDown(entry, e);
-                  }}
-                  onClick={(e) => pick(entry, index, e)}
-                  onDoubleClick={() => props.onEnter(entry)}
-                  onContextMenu={(e) => {
-                    if (!selected.includes(entry.path)) pick(entry, index, e);
-                    props.onRowMenu(entry, e);
-                  }}
-                  onKeyDown={(e) => e.key === "Enter" && props.onEnter(entry)}
-                >
-                  <span className={`fs-icon ${entry.kind}`}>
-                    {entry.kind === "dir" ? <IconFiles size={14} /> : entry.kind === "link" ? <IconLink size={14} /> : <IconFile size={14} />}
-                  </span>
-                  <span className="fs-name">{entry.name}</span>
-                  <span className="fs-size">{entry.kind === "dir" ? "" : fmtSize(entry.size)}</span>
-                  <span className="fs-mode">{fmtMode(entry.mode)}</span>
-                  <span className="fs-time">{fmtMtime(entry.mtime)}</span>
-                  <span className="fs-row-actions">
-                    {entry.kind !== "dir" && (
-                      <button type="button" aria-label="编辑" title="用内置编辑器打开" onClick={(e) => { e.stopPropagation(); props.onEdit(entry); }}>
-                        <IconFileEdit size={13} />
-                      </button>
-                    )}
-                    <button
-                      type="button"
-                      aria-label={side === "local" ? "上传" : "下载"}
-                      title={side === "local" ? "上传到远程当前目录（目录也行）" : "下载到本地当前目录（目录也行）"}
-                      onClick={(e) => { e.stopPropagation(); props.onTransfer(entry); }}
+                {window_.padTop > 0 && <div style={{ height: window_.padTop }} />}
+                {entries.shown.slice(window_.from, window_.to).map((entry, offset) => {
+                  const index = window_.from + offset;
+                  return (
+                    <div
+                      key={entry.path}
+                      className={`fs-row ${selected.includes(entry.path) ? "on" : ""} ${dropDir === entry.path ? "drop-here" : ""}`}
+                      role="button"
+                      tabIndex={0}
+                      title={entry.kind === "dir" ? `${entry.name} —— 双击进入` : `${entry.name} —— 双击用编辑器打开`}
+                      data-path={entry.path}
+                      data-dir={entry.kind === "dir" ? entry.path : undefined}
+                      onMouseDown={(e) => {
+                        // Shift / Ctrl 点会顺带选中一片文字，拦掉
+                        if (e.shiftKey || e.ctrlKey || e.metaKey) e.preventDefault();
+                        props.onRowMouseDown(entry, e);
+                      }}
+                      onClick={(e) => pick(entry, index, e)}
+                      onDoubleClick={() => props.onEnter(entry)}
+                      onContextMenu={(e) => {
+                        if (!selected.includes(entry.path)) pick(entry, index, e);
+                        props.onRowMenu(entry, e);
+                      }}
+                      onKeyDown={(e) => e.key === "Enter" && props.onEnter(entry)}
                     >
-                      {side === "local" ? <IconUpload size={13} /> : <IconDownload size={13} />}
-                    </button>
-                    <button type="button" aria-label="改名" title="改名" onClick={(e) => { e.stopPropagation(); props.onRename(entry); }}>
-                      <IconEdit size={13} />
-                    </button>
-                    <button type="button" aria-label="删除" title="删除" onClick={(e) => { e.stopPropagation(); props.onRemove(entry); }}>
-                      <IconTrash size={13} />
-                    </button>
-                  </span>
-                </div>
-                );
-              })}
-              {window_.padBottom > 0 && <div style={{ height: window_.padBottom }} />}
+                      <input
+                        type="checkbox"
+                        aria-label={title + "选择 " + entry.name}
+                        checked={selected.includes(entry.path)}
+                        onMouseDown={(e) => e.stopPropagation()}
+                        onClick={(e) => e.stopPropagation()}
+                        onDoubleClick={(e) => e.stopPropagation()}
+                        onChange={(e) =>
+                          props.onSelect(e.target.checked ? [...selected, entry.path] : selected.filter((p) => p !== entry.path))
+                        }
+                      />
+                      <span className={`fs-icon ${entry.kind}`}>
+                        {entry.kind === "dir" ? (
+                          <IconFiles size={14} />
+                        ) : entry.kind === "link" ? (
+                          <IconLink size={14} />
+                        ) : (
+                          <IconFile size={14} />
+                        )}
+                      </span>
+                      <span className="fs-name">{entry.name}</span>
+                      <span className="fs-size">{entry.kind === "dir" ? "" : fmtSize(entry.size)}</span>
+                      <span className="fs-mode">{fmtMode(entry.mode)}</span>
+                      <span className="fs-time">{fmtMtime(entry.mtime)}</span>
+                      <span className="fs-row-actions">
+                        {entry.kind !== "dir" && (
+                          <button
+                            type="button"
+                            aria-label="编辑"
+                            title="用内置编辑器打开"
+                            onClick={(e) => {
+                              e.stopPropagation();
+                              props.onEdit(entry);
+                            }}
+                          >
+                            <IconFileEdit size={13} />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          aria-label={side === "local" ? "上传" : "下载"}
+                          title={side === "local" ? "上传到远程当前目录（目录也行）" : "下载到本地当前目录（目录也行）"}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onTransfer(entry);
+                          }}
+                        >
+                          {side === "local" ? <IconUpload size={13} /> : <IconDownload size={13} />}
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="改名"
+                          title="改名"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onRename(entry);
+                          }}
+                        >
+                          <IconEdit size={13} />
+                        </button>
+                        <button
+                          type="button"
+                          aria-label="删除"
+                          title="删除"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            props.onRemove(entry);
+                          }}
+                        >
+                          <IconTrash size={13} />
+                        </button>
+                      </span>
+                    </div>
+                  );
+                })}
+                {window_.padBottom > 0 && <div style={{ height: window_.padBottom }} />}
               </>
             )}
           </>
@@ -1860,7 +2256,9 @@ function FilePane(props: FilePaneProps) {
       </div>
 
       <footer className="fs-foot">
-        <span>{counts.dirs} 个目录 · {counts.files} 个文件</span>
+        <span>
+          {counts.dirs} 个目录 · {counts.files} 个文件
+        </span>
         {entries.hidden > 0 && <span className="fs-foot-dim">藏着 {entries.hidden} 个</span>}
         {selected.length === 0 && (
           <span className="fs-foot-dim">↑↓ 选 · Del 删 · Ctrl+C/X/V 复制剪切粘贴（粘到对面那栏就是传输）</span>

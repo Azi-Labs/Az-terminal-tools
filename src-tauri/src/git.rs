@@ -1,9 +1,5 @@
-//! 本地终端旁边的 git 面板要的信息：分支、领先落后、改动列表、最近提交、分支列表、stash 数。
-//!
-//! 全部靠调 `git` 命令行拿，不自己读 .git —— 这样用户装的是什么版本、配了什么 hook，
-//! 看到的就是什么，跟他在终端里敲出来的一致。操作（pull / push / checkout）不在这儿做，
-//! 面板只是把命令送进终端，让用户看到真实输出。
-
+//! 读取 Git 状态，并在再次验证过的仓库根目录执行面板允许的操作。
+//! 文件路径和提交说明以独立参数传入，不经交互式 shell 解释。
 use std::process::Command;
 
 use crate::ssh::SshError;
@@ -49,7 +45,10 @@ const MAX_CHANGES: usize = 200;
 fn run(cwd: &str, args: &[&str]) -> Result<String, String> {
     let mut cmd = Command::new("git");
     // quotepath=false：非 ASCII 路径别转义成 \346\226\207；color 关掉，免得解析到转义码
-    cmd.args(["-c", "core.quotepath=false", "-c", "color.ui=never"]).args(args).current_dir(cwd);
+    cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .args(["--no-pager", "--literal-pathspecs", "-c", "core.quotepath=false", "-c", "color.ui=never"])
+        .args(args)
+        .current_dir(cwd);
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -57,7 +56,11 @@ fn run(cwd: &str, args: &[&str]) -> Result<String, String> {
         cmd.creation_flags(0x0800_0000);
     }
     let out = cmd.output().map_err(|e| {
-        if e.kind() == std::io::ErrorKind::NotFound { "这台机器上找不到 git（不在 PATH 里）".to_string() } else { format!("{e}") }
+        if e.kind() == std::io::ErrorKind::NotFound {
+            "这台机器上找不到 git（不在 PATH 里）".to_string()
+        } else {
+            format!("{e}")
+        }
     })?;
     if !out.status.success() {
         return Err(String::from_utf8_lossy(&out.stderr).trim().to_string());
@@ -162,7 +165,19 @@ pub fn git_info(cwd: String) -> Result<Option<GitInfo>, SshError> {
     let stashes = run(cwd, &["stash", "list", "--format=%gd"])
         .map(|text| text.lines().filter(|l| !l.trim().is_empty()).count() as u32)
         .unwrap_or(0);
-    Ok(Some(GitInfo { root, branch, detached, ahead, behind, upstream, changes, truncated, commits, branches, stashes }))
+    Ok(Some(GitInfo {
+        root,
+        branch,
+        detached,
+        ahead,
+        behind,
+        upstream,
+        changes,
+        truncated,
+        commits,
+        branches,
+        stashes,
+    }))
 }
 
 #[cfg(test)]
@@ -202,4 +217,51 @@ mod tests {
         assert_eq!(changes[1].path, "新文件.txt");
         assert_eq!(changes[2].path, "old -> new");
     }
+}
+
+fn allowed(args: &[&str]) -> bool {
+    match args {
+        ["status"]
+        | ["diff"]
+        | ["log", "--oneline", "--graph", "-20"]
+        | ["remote", "-v"]
+        | ["stash"]
+        | ["stash", "list" | "pop"]
+        | ["add", "-u" | "-A"]
+        | ["restore", "--staged", "."]
+        | ["fetch", "--all", "--prune"]
+        | ["pull" | "push"] => true,
+        ["commit", "-m", text] => !text.trim().is_empty(),
+        ["show", id] => !id.is_empty() && id.chars().all(|c| c.is_ascii_hexdigit()),
+        ["checkout", name] | ["checkout", "-b", name] | ["push", "-u", "origin", name] => {
+            !name.is_empty() && !name.starts_with('-') && !name.contains(':')
+        }
+        ["add" | "diff" | "checkout", "--", p]
+        | ["diff", "--cached", "--", p]
+        | ["restore", "--staged", "--", p]
+        | ["clean", "-f", "--", p] => {
+            !p.is_empty() && std::path::Path::new(p).components().all(|c| matches!(c, std::path::Component::Normal(_)))
+        }
+        _ => false,
+    }
+}
+#[tauri::command(async)]
+pub fn git_run(root: String, args: Vec<String>) -> Result<String, SshError> {
+    let argv = args.iter().map(String::as_str).collect::<Vec<_>>();
+    if !allowed(&argv) {
+        return Err(SshError::plain("不支持的 Git 操作"));
+    }
+    let actual = run(&root, &["rev-parse", "--show-toplevel"]).map_err(|e| SshError::plain(&e))?;
+    if actual.trim() != root || !std::path::Path::new(&root).is_absolute() {
+        return Err(SshError::plain("仓库位置变化，请刷新后重试"));
+    }
+    let out = run(&root, &argv).map_err(|e| SshError::new("Git 执行失败", e))?;
+    Ok(if out.len() > 256 * 1024 { out.chars().take(65536).collect::<String>() + "\n… 输出已截断" } else { out })
+}
+#[test]
+fn panel_actions_are_explicit() {
+    assert!(allowed(&["commit", "-m", "it's $1"]));
+    assert!(!allowed(&["commit", "-am", "x"]));
+    assert!(!allowed(&["checkout", "--force"]));
+    assert!(!allowed(&["add", "--", "../elsewhere"]));
 }

@@ -24,23 +24,15 @@ fn pretty(path: &Path) -> String {
 /// 用户主目录
 #[tauri::command(async)]
 pub fn local_home() -> String {
-    let home = std::env::var("USERPROFILE")
-        .or_else(|_| std::env::var("HOME"))
-        .unwrap_or_else(|_| ".".to_string());
-    PathBuf::from(home)
-        .canonicalize()
-        .map(|p| pretty(&p))
-        .unwrap_or_else(|_| ".".to_string())
+    let home = std::env::var("USERPROFILE").or_else(|_| std::env::var("HOME")).unwrap_or_else(|_| ".".to_string());
+    PathBuf::from(home).canonicalize().map(|p| pretty(&p)).unwrap_or_else(|_| ".".to_string())
 }
 
 /// Windows 盘符列表（其它平台返回根目录）
 #[tauri::command(async)]
 pub fn local_drives() -> Vec<String> {
     if cfg!(windows) {
-        ('A'..='Z')
-            .map(|c| format!("{c}:\\"))
-            .filter(|p| Path::new(p).exists())
-            .collect()
+        ('A'..='Z').map(|c| format!("{c}:\\")).filter(|p| Path::new(p).exists()).collect()
     } else {
         vec!["/".to_string()]
     }
@@ -62,12 +54,8 @@ pub fn local_places() -> Vec<Place> {
     let mut places = vec![Place { label: "主目录".into(), path: home.clone(), kind: "home" }];
 
     // 常见子目录，存在才列（英文名和中文系统都按实际目录判断）
-    for (label, name) in [
-        ("桌面", "Desktop"),
-        ("下载", "Downloads"),
-        ("文档", "Documents"),
-        ("图片", "Pictures"),
-    ] {
+    for (label, name) in [("桌面", "Desktop"), ("下载", "Downloads"), ("文档", "Documents"), ("图片", "Pictures")]
+    {
         let path = PathBuf::from(&home).join(name);
         if path.is_dir() {
             places.push(Place { label: label.into(), path: pretty(&path), kind: "folder" });
@@ -83,9 +71,7 @@ pub fn local_places() -> Vec<Place> {
 #[tauri::command(async)]
 pub fn local_list(path: String) -> Result<Listing, SshError> {
     let target = if path.trim().is_empty() { PathBuf::from(local_home()) } else { PathBuf::from(&path) };
-    let canonical = target
-        .canonicalize()
-        .map_err(|e| SshError::new("这个目录进不去", e))?;
+    let canonical = target.canonicalize().map_err(|e| SshError::new("这个目录进不去", e))?;
 
     let read = std::fs::read_dir(&canonical).map_err(|e| SshError::new("读不了这个目录，可能没权限", e))?;
 
@@ -117,11 +103,7 @@ pub fn local_list(path: String) -> Result<Listing, SshError> {
     }
     sort_entries(&mut entries);
 
-    Ok(Listing {
-        parent: canonical.parent().map(pretty),
-        path: pretty(&canonical),
-        entries,
-    })
+    Ok(Listing { parent: canonical.parent().map(pretty), path: pretty(&canonical), entries })
 }
 
 #[tauri::command(async)]
@@ -177,15 +159,12 @@ pub fn local_read_text(path: String, encoding: Option<String>) -> Result<TextFil
         return Err(SshError::plain("文件太大（超过 2MB），编辑器不开"));
     }
     let bytes = std::fs::read(&path).map_err(|e| SshError::new("打不开这个文件，可能没权限", e))?;
-    let mtime = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
+    let mtime = meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
 
+    let digest = crate::sftp::fingerprint(&bytes);
     let decoded = to_text(bytes, encoding.as_deref())?;
     Ok(TextFile {
+        digest,
         name: Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| path.clone()),
         newline: crate::sftp::newline_of(&decoded.text),
         size: meta.len(),
@@ -212,15 +191,17 @@ fn mtime_of(path: &str) -> u64 {
 /// 本地可以做真正的原子替换（临时文件 + rename），断电断在中间也不会留半截文件。
 /// `expect_mtime` 对不上说明这个文件在别处被改过，先停下来问一句。
 #[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
 pub fn local_write_text(
     path: String,
     content: String,
     encoding: Option<String>,
     newline: Option<String>,
+    expect_digest: Option<String>,
     expect_mtime: Option<u64>,
     force: Option<bool>,
     bom: Option<bool>,
-) -> Result<u64, SshError> {
+) -> Result<crate::sftp::Saved, SshError> {
     if !force.unwrap_or(false) {
         if let Some(expected) = expect_mtime.filter(|one| *one > 0) {
             let now = mtime_of(&path);
@@ -242,32 +223,28 @@ pub fn local_write_text(
         }
         _ => PathBuf::from(&path),
     };
-    let tmp = target.with_extension(format!(
-        "{}az-tmp",
-        target.extension().map(|e| format!("{}.", e.to_string_lossy())).unwrap_or_default()
-    ));
-    {
-        use std::io::Write;
-        let mut file = std::fs::File::create(&tmp).map_err(|e| SshError::new("写不进去，检查权限或只读属性", e))?;
-        file.write_all(&bytes)
-            .and_then(|_| file.sync_all())
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                SshError::new("写不进去，检查权限或只读属性", e)
-            })?;
+    use std::io::{Read, Write};
+    let err = |e| SshError::new("本地保存失败", e);
+    if bytes.len() as u64 > MAX_EDIT_BYTES {
+        return Err(SshError::plain("文件超过编辑上限"));
     }
-    // 原文件的权限位（Unix 的 rwx）搬到新文件上，别把 755 的脚本存成 644
-    #[cfg(unix)]
-    if let Ok(meta) = std::fs::metadata(&target) {
-        let _ = std::fs::set_permissions(&tmp, meta.permissions());
+    let mut tmp = tempfile::NamedTempFile::new_in(target.parent().unwrap_or(Path::new("."))).map_err(err)?;
+    tmp.write_all(&bytes).and_then(|_| tmp.as_file().sync_all()).map_err(err)?;
+    let original = std::fs::File::open(&target).map_err(err)?;
+    tmp.as_file().set_permissions(original.metadata().map_err(err)?.permissions()).map_err(err)?;
+    if !force.unwrap_or(false) {
+        let mut data = Vec::new();
+        original.take(MAX_EDIT_BYTES + 1).read_to_end(&mut data).map_err(err)?;
+        if expect_digest != Some(crate::sftp::fingerprint(&data)) {
+            return Err(SshError::stale(mtime_of(&path)));
+        }
     }
-    // rename 在 Windows 和 POSIX 上都会覆盖同名文件，而且是原子的
-    std::fs::rename(&tmp, &target).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        SshError::new("替换原文件失败，检查权限或只读属性", e)
-    })?;
-
-    Ok(mtime_of(&path))
+    tmp.persist(&target).map_err(|e| err(e.error))?;
+    Ok(crate::sftp::Saved {
+        mtime: mtime_of(&path),
+        digest: crate::sftp::fingerprint(&bytes),
+        size: bytes.len() as u64,
+    })
 }
 
 /// 拼路径：给前端做“上传到远程当前目录 / 下载到本地当前目录”用
@@ -320,20 +297,46 @@ fn copy_local(from: &Path, to: &Path) -> std::io::Result<()> {
 
 /// 批量看一眼这些本地路径存不存在（传输前查覆盖冲突）
 #[tauri::command(async)]
-pub fn local_stat(paths: Vec<String>) -> Vec<Option<crate::sftp::Stat>> {
-    paths
-        .into_iter()
-        .map(|path| {
-            std::fs::metadata(&path).ok().map(|meta| crate::sftp::Stat {
-                size: meta.len(),
-                mtime: meta
-                    .modified()
-                    .ok()
-                    .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                    .map(|d| d.as_secs())
-                    .unwrap_or(0),
-                is_dir: meta.is_dir(),
-            })
-        })
-        .collect()
+pub fn local_stat(paths: Vec<String>) -> Result<Vec<Option<crate::sftp::Stat>>, SshError> {
+    paths.into_iter().map(|p| stat_path(Path::new(&p))).collect()
+}
+pub(crate) fn stat_path(path: &Path) -> Result<Option<crate::sftp::Stat>, SshError> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(SshError::new("检查文件属性失败", e)),
+    };
+    if meta.is_symlink() {
+        return Err(SshError::plain("请选择链接的实际路径"));
+    }
+    Ok(Some(crate::sftp::Stat {
+        size: meta.len(),
+        mtime: meta.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0),
+        is_dir: meta.is_dir(),
+    }))
+}
+
+#[test]
+fn editor_checks_content_even_when_timestamp_matches() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("editor.txt");
+    std::fs::write(&p, b"other").unwrap();
+    let name = p.to_string_lossy().to_string();
+    let save = |old: &[u8]| {
+        local_write_text(
+            name.clone(),
+            "ok".into(),
+            None,
+            None,
+            Some(crate::sftp::fingerprint(old)),
+            Some(mtime_of(&name)),
+            None,
+            None,
+        )
+    };
+    assert!(save(b"first").is_err());
+    assert_eq!(std::fs::read(&p).unwrap(), b"other");
+    assert_eq!(save(b"other").unwrap().size, 2);
+    assert_eq!(std::fs::read(&p).unwrap(), b"ok");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
 }

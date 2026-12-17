@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useLayoutEffect, useRef, useState } from "react";
 import { IconFileEdit, IconFileText, IconServer, IconSettings, IconX, IconNote, IconTerminal, IconDatabase, IconHome } from "./icons";
 import { ContextMenu, menuAt, type MenuState } from "./ContextMenu";
 import { SHORTCUTS } from "../shortcuts";
@@ -34,6 +34,19 @@ interface TabBarProps {
 
 export function TabBar({ items, activeId, onSelect, onClose, onCloseMany, splitId, splitDir, onSplit, onEndSplit, onFlipDir, onBlank }: TabBarProps) {
   const [menu, setMenu] = useState<MenuState | null>(null);
+  const current = useRef<HTMLDivElement>(null);
+
+  // 新标签按钮固定在滚动区外。切换标签或窗口变窄时，让选中的标签保持可见。
+  useLayoutEffect(() => {
+    const tab = current.current;
+    if (!tab?.parentElement) return;
+    const reveal = () => tab.scrollIntoView({ block: "nearest", inline: "nearest" });
+    reveal();
+    const observer = new ResizeObserver(reveal);
+    observer.observe(tab.parentElement);
+    return () => observer.disconnect();
+  }, [activeId, items.length]);
+
   if (items.length === 0) return null;
 
   const openMenu = (id: string, e: React.MouseEvent) =>
@@ -69,6 +82,7 @@ export function TabBar({ items, activeId, onSelect, onClose, onCloseMany, splitI
       {items.map((tab) => (
         <div
           key={tab.id}
+          ref={activeId === tab.id ? current : null}
           className={`tab ${activeId === tab.id ? "on" : ""}`}
           role="button"
           tabIndex={0}

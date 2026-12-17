@@ -1,20 +1,65 @@
+import { identity, storageError } from "../store";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { MenuEntry } from "../components/ContextMenu";
-import { IconChevronDown, IconChevronRight, IconDatabase, IconLock, IconPlay, IconRefresh, IconSettings, IconX } from "../components/icons";
+import {
+  IconChevronDown,
+  IconChevronRight,
+  IconDatabase,
+  IconLock,
+  IconPlay,
+  IconRefresh,
+  IconSettings,
+  IconX,
+} from "../components/icons";
 import { DbPage } from "./DbPage";
 import { takeSecret } from "../secrets";
 import { DB_KINDS, type DbConn } from "../types";
 
-interface DbOpened { sessionId: string; server: string; database: string | null }
-interface DbResult { columns: string[]; rows: (string | null)[][]; affected: number | null; truncated: boolean; elapsedMs: number }
-interface TableNode { name: string; kind: "table" | "view" }
-interface SchemaNode { name: string; current: boolean; tables: TableNode[] }
-interface DbSchema { schemas: SchemaNode[] }
-interface RedisKey { key: string; kind: string; ttl: number }
-interface RedisScan { cursor: number; keys: RedisKey[] }
-interface RedisPeek { kind: string; ttl: number; len: number; value: unknown; truncated: boolean }
-interface DbError { message: string; detail?: string | null }
+interface DbOpened {
+  sessionId: string;
+  server: string;
+  database: string | null;
+}
+interface DbResult {
+  columns: string[];
+  rows: (string | null)[][];
+  affected: number | null;
+  truncated: boolean;
+  elapsedMs: number;
+}
+interface TableNode {
+  name: string;
+  kind: "table" | "view";
+}
+interface SchemaNode {
+  name: string;
+  current: boolean;
+  tables: TableNode[];
+}
+interface DbSchema {
+  schemas: SchemaNode[];
+}
+interface RedisKey {
+  key: string;
+  kind: string;
+  ttl: number;
+}
+interface RedisScan {
+  cursor: number;
+  keys: RedisKey[];
+}
+interface RedisPeek {
+  kind: string;
+  ttl: number;
+  len: number;
+  value: unknown;
+  truncated: boolean;
+}
+interface DbError {
+  message: string;
+  detail?: string | null;
+}
 
 type Phase =
   | { kind: "idle" }
@@ -24,6 +69,8 @@ type Phase =
 type Mode = "console" | "config";
 
 interface DbViewProps {
+  sshSessionId?: string;
+  request?: { mode: Mode };
   db: DbConn;
   active: boolean;
   initialMode?: Mode;
@@ -54,26 +101,74 @@ function splitArgs(line: string): string[] {
   for (let i = 0; i < line.length; i++) {
     const ch = line[i];
     if (quote) {
-      if (ch === "\\" && i + 1 < line.length) { cur += line[++i]; continue; }
-      if (ch === quote) { quote = null; continue; }
+      if (ch === "\\" && i + 1 < line.length) {
+        cur += line[++i];
+        continue;
+      }
+      if (ch === quote) {
+        quote = null;
+        continue;
+      }
       cur += ch;
       continue;
     }
-    if (ch === '"' || ch === "'") { quote = ch; has = true; continue; }
-    if (/\s/.test(ch)) { if (cur || has) { out.push(cur); cur = ""; has = false; } continue; }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      has = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (cur || has) {
+        out.push(cur);
+        cur = "";
+        has = false;
+      }
+      continue;
+    }
     cur += ch;
   }
   if (cur || has) out.push(cur);
   return out;
 }
 
-const fmtTtl = (ttl: number) => (ttl === -1 ? "不过期" : ttl === -2 ? "不存在" : ttl >= 3600 ? `${Math.round(ttl / 3600)}h` : ttl >= 60 ? `${Math.round(ttl / 60)}m` : `${ttl}s`);
+const fmtTtl = (ttl: number) =>
+  ttl === -1
+    ? "不过期"
+    : ttl === -2
+      ? "不存在"
+      : ttl >= 3600
+        ? `${Math.round(ttl / 3600)}h`
+        : ttl >= 60
+          ? `${Math.round(ttl / 60)}m`
+          : `${ttl}s`;
 
 /**
  * 数据库标签：连接卡 → 控制台。
  * SQL 那两家是「库表树 + 编辑器 + 结果表」，Redis 是「key 浏览 + 命令行 + 内容预览」。
  */
-export function DbView({ db, active, initialMode, autoConnect, onSession, onSaveDb, onDeleteDb, onConfigDirty, appMenu }: DbViewProps) {
+export function DbView({
+  sshSessionId,
+  request,
+  db,
+  active,
+  initialMode,
+  autoConnect,
+  onSession,
+  onSaveDb,
+  onDeleteDb,
+  onConfigDirty,
+  appMenu,
+}: DbViewProps) {
+  const bound = useRef<string>();
+  const [sql, setSql] = useState("");
+  const [configDirty, markConfig] = useState(false);
+  const [queryBusy, markBusy] = useState(false);
+  useEffect(() => onConfigDirty(configDirty || queryBusy || !!sql.trim()), [configDirty, queryBusy, sql, onConfigDirty]);
+  const linked = useRef<string>();
+  const closeLink = () => {
+    if (linked.current) void invoke("tunnel_close", { id: linked.current }).catch(() => {});
+    linked.current = undefined;
+  };
   const [phase, setPhase] = useState<Phase>({ kind: "idle" });
   const [mode, setMode] = useState<Mode>(initialMode ?? "console");
   const [seed] = useState(() => takeSecret(db.id));
@@ -87,54 +182,88 @@ export function DbView({ db, active, initialMode, autoConnect, onSession, onSave
   tell.current = onSession;
   useEffect(() => {
     mounted.current = true;
-    return () => { mounted.current = false; };
+    return () => {
+      mounted.current = false;
+    };
   }, []);
 
   const meta = DB_KINDS.find((one) => one.value === db.kind) ?? DB_KINDS[0];
   const open = phase.kind === "open" ? phase : null;
 
-  const connect = useCallback(async (silent = false) => {
-    const live = phaseRef.current.kind;
-    if (live === "connecting" || live === "open") return;
-    const sessionId = `db-${db.id}-${Date.now().toString(36)}`;
-    setPhase({ kind: "connecting" });
-    try {
-      const got = await invoke<DbOpened>("db_connect", {
-        spec: {
-          sessionId,
-          connId: db.id,
-          kind: db.kind,
-          host: db.host,
-          port: db.port,
-          username: db.username,
-          password: password || null,
-          database: db.database ?? null,
-          remember: !silent && remember && password !== "",
-        },
-      });
-      if (!mounted.current) { invoke("db_close", { sessionId }).catch(() => {}); return; }
-      if (!silent && remember && password) setSaved(true);
-      setPassword("");
-      setPhase({ kind: "open", sessionId: got.sessionId, server: got.server, database: got.database });
-      tell.current(got.sessionId);
-    } catch (e) {
-      if (mounted.current) setPhase({ kind: "error", err: errOf(e) });
-    }
-  }, [db, password, remember]);
+  const connect = useCallback(
+    async (silent = false) => {
+      const live = phaseRef.current.kind;
+      if (live === "connecting" || live === "open") return;
+      const sessionId = crypto.randomUUID();
+      phaseRef.current = { kind: "connecting" };
+      setPhase({ kind: "connecting" });
+      try {
+        let host = db.host,
+          port = db.port;
+        if (db.sshId) {
+          if (!sshSessionId) throw new Error("请先连接指定的 SSH 主机，未尝试直连");
+          const id = crypto.randomUUID();
+          port = await invoke<number>("tunnel_open", {
+            sessionId: sshSessionId,
+            spec: { id, kind: "local", listenHost: "127.0.0.1", listenPort: 0, destHost: host, destPort: port },
+          });
+          bound.current = sshSessionId;
+          linked.current = id;
+          host = "127.0.0.1";
+          if (!mounted.current) {
+            closeLink();
+            return;
+          }
+        }
+        const got = await invoke<DbOpened>("db_connect", {
+          spec: {
+            sessionId,
+            connId: db.credentialKey ?? db.id,
+            kind: db.kind,
+            host,
+            port,
+            username: db.username,
+            password: password || null,
+            database: db.database ?? null,
+            remember: !silent && remember && password !== "",
+          },
+        });
+        if (!mounted.current) {
+          invoke("db_close", { sessionId }).catch(() => {});
+          return;
+        }
+        if (!silent && remember && password) setSaved(true);
+        setPassword("");
+        phaseRef.current = { kind: "open", sessionId: got.sessionId, server: got.server, database: got.database };
+        setPhase(phaseRef.current);
+        tell.current(got.sessionId);
+      } catch (e) {
+        closeLink();
+        if (mounted.current) setPhase({ kind: "error", err: errOf(e) });
+      }
+    },
+    [db, password, remember, sshSessionId],
+  );
   const connectNow = useRef(connect);
   connectNow.current = connect;
 
   // 开标签先问钥匙串：记过密码就直接连
   const probed = useRef(false);
+  const targetRef = useRef("");
+  targetRef.current = identity(db);
   useEffect(() => {
     if (probed.current) return;
     probed.current = true;
-    invoke<boolean>("creds_has", { connId: db.id })
+    const target = identity(db);
+    invoke<boolean>("creds_has", { connId: db.credentialKey ?? db.id })
       .then((has) => {
-        if (!mounted.current) return;
+        if (!mounted.current || target !== targetRef.current) return;
         setSaved(has);
         if (!autoConnect) return;
-        if (seed?.secret) { void connectNow.current(false); return; }
+        if (seed?.secret) {
+          void connectNow.current(false);
+          return;
+        }
         if (has || db.kind === "redis") void connectNow.current(true);
       })
       .catch(() => {});
@@ -142,19 +271,38 @@ export function DbView({ db, active, initialMode, autoConnect, onSession, onSave
 
   const disconnect = useCallback(() => {
     const live = phaseRef.current;
-    if (live.kind === "open") invoke("db_close", { sessionId: live.sessionId }).catch(() => {});
+    if (live.kind === "open") void invoke("db_close", { sessionId: live.sessionId }).catch(() => {});
+    closeLink();
     tell.current(null);
     setPhase({ kind: "idle" });
   }, []);
+  useEffect(() => {
+    if (request) setMode(request.mode);
+  }, [request]);
+  useEffect(() => {
+    if (open && db.sshId && sshSessionId !== bound.current) {
+      disconnect();
+      setPhase({ kind: "error", err: { message: "SSH 隧道已断开，请重连主机后重试" } });
+    }
+  }, [open, db.sshId, sshSessionId, disconnect]);
   // 关标签把连接收掉
-  useEffect(() => () => {
-    const live = phaseRef.current;
-    if (live.kind === "open") invoke("db_close", { sessionId: live.sessionId }).catch(() => {});
-    tell.current(null);
-  }, []);
+  useEffect(
+    () => () => {
+      const live = phaseRef.current;
+      if (live.kind === "open") void invoke("db_close", { sessionId: live.sessionId }).catch(() => {});
+      closeLink();
+      tell.current(null);
+    },
+    [],
+  );
 
   const forget = async () => {
-    await invoke("creds_forget", { connId: db.id }).catch(() => {});
+    try {
+      await invoke("creds_forget", { connId: db.credentialKey ?? db.id });
+    } catch {
+      storageError("系统钥匙串清理失败");
+      return;
+    }
     setSaved(false);
   };
 
@@ -173,26 +321,36 @@ export function DbView({ db, active, initialMode, autoConnect, onSession, onSave
         <span className={`status-dot ${open ? "live" : "down"}`} title={open ? "连着" : "没连上"} />
         <b>{db.name}</b>
         <span className="session-meta">
-          {meta.label} · {db.username ? `${db.username}@` : ""}{db.host}:{db.port}{db.database ? `/${db.database}` : ""}
+          {meta.label} · {db.username ? `${db.username}@` : ""}
+          {db.host}:{db.port}
+          {db.database ? `/${db.database}` : ""}
           {open && <> · {open.server}</>}
         </span>
         <div className="seg mini">
           <button type="button" className={mode === "console" ? "on" : ""} onClick={() => setMode("console")}>
-            <IconDatabase size={13} />控制台
+            <IconDatabase size={13} />
+            控制台
           </button>
           <button type="button" className={mode === "config" ? "on" : ""} onClick={() => setMode("config")}>
-            <IconSettings size={13} />配置
+            <IconSettings size={13} />
+            配置
           </button>
         </div>
         <span className="foot-spacer" />
         {open ? (
-          <button className="session-close" type="button" onClick={disconnect} title="断开这条连接"><IconX size={13} />断开</button>
+          <button className="session-close" type="button" onClick={disconnect} title="断开这条连接">
+            <IconX size={13} />
+            断开
+          </button>
         ) : (
           <button
             className="btn-primary sm"
             type="button"
             disabled={phase.kind === "connecting"}
-            onClick={() => { if (mode === "config") setMode("console"); void connect(); }}
+            onClick={() => {
+              if (mode === "config") setMode("console");
+              void connect();
+            }}
           >
             {phase.kind === "connecting" ? "连接中……" : "连接"}
           </button>
@@ -204,10 +362,22 @@ export function DbView({ db, active, initialMode, autoConnect, onSession, onSave
           <DbPage
             db={db}
             embedded
-            onSave={(next) => onSaveDb(next)}
-            onSecret={(secret, keep) => { setPassword(secret); setRemember(keep); setMode("console"); }}
+            onSave={(next) => {
+              if (identity(db) !== identity(next) || db.database !== next.database) {
+                if (open || phase.kind === "connecting" || sql.trim())
+                  throw storageError("请先断开数据库并保留或清空 SQL 草稿，再更改目标");
+                setPassword("");
+                setSaved(false);
+              }
+              onSaveDb(next);
+            }}
+            onSecret={(secret, keep) => {
+              setPassword(secret);
+              setRemember(keep);
+              setMode("console");
+            }}
             onDelete={onDeleteDb}
-            onDirtyChange={onConfigDirty}
+            onDirtyChange={markConfig}
           />
         </div>
 
@@ -216,20 +386,26 @@ export function DbView({ db, active, initialMode, autoConnect, onSession, onSave
             db.kind === "redis" ? (
               <RedisConsole sessionId={open.sessionId} active={active} />
             ) : (
-              <SqlConsole sessionId={open.sessionId} kind={db.kind} active={active} />
+              <SqlConsole sql={sql} setSql={setSql} onBusy={markBusy} sessionId={open.sessionId} kind={db.kind} active={active} />
             )
           ) : (
             <div className="connect-wrap">
               <div className="connect-card">
                 <div className="connect-head">
                   <h2>{db.name}</h2>
-                  <span>{meta.label} · {db.username ? `${db.username}@` : ""}{db.host}:{db.port}{db.database ? `/${db.database}` : ""}</span>
+                  <span>
+                    {meta.label} · {db.username ? `${db.username}@` : ""}
+                    {db.host}:{db.port}
+                    {db.database ? `/${db.database}` : ""}
+                  </span>
                 </div>
                 {saved && !password ? (
                   <div className="saved-row">
                     <IconLock size={14} />
                     <span>密码记在系统钥匙串里，直接连就行</span>
-                    <button type="button" onClick={forget} title="从系统钥匙串里删掉">忘掉</button>
+                    <button type="button" onClick={forget} title="从系统钥匙串里删掉">
+                      忘掉
+                    </button>
                   </div>
                 ) : (
                   <label className="field">
@@ -277,11 +453,29 @@ export function DbView({ db, active, initialMode, autoConnect, onSession, onSave
 
 // ---------- SQL ----------
 
-function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbConn["kind"]; active: boolean }) {
+function SqlConsole({
+  sessionId,
+  kind,
+  active,
+  sql,
+  setSql,
+  onBusy,
+}: {
+  sql: string;
+  setSql: (value: string) => void;
+  onBusy: (value: boolean) => void;
+  sessionId: string;
+  kind: DbConn["kind"];
+  active: boolean;
+}) {
   const [schema, setSchema] = useState<DbSchema | null>(null);
   const [schemaErr, setSchemaErr] = useState<string | null>(null);
   const [openSchemas, setOpenSchemas] = useState<Record<string, boolean>>({});
-  const [sql, setSql] = useState("");
+  const queryId = useRef("");
+  const [page, setPage] = useState(0);
+  const [preview, setPreview] = useState("");
+  const [stopping, stop] = useState(false);
+  useEffect(() => () => onBusy(false), [onBusy]);
   const [limit, setLimit] = useState(500);
   const [result, setResult] = useState<DbResult | null>(null);
   const [err, setErr] = useState<DbError | null>(null);
@@ -292,7 +486,9 @@ function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbCo
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
-    return () => { live.current = false; };
+    return () => {
+      live.current = false;
+    };
   }, []);
 
   const loadSchema = useCallback(() => {
@@ -308,40 +504,64 @@ function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbCo
           return next;
         });
       })
-      .catch((e) => { if (live.current) setSchemaErr(errOf(e).message); });
+      .catch((e) => {
+        if (live.current) setSchemaErr(errOf(e).message);
+      });
   }, [sessionId]);
-  useEffect(() => { loadSchema(); }, [loadSchema]);
+  useEffect(() => {
+    loadSchema();
+  }, [loadSchema]);
 
-  const run = useCallback(async (text?: string) => {
-    const query = (text ?? sql).trim();
-    if (!query || running) return;
-    setRunning(true);
-    setErr(null);
-    try {
-      const got = await invoke<DbResult>("db_query", { sessionId, sql: query, limit });
-      if (!live.current) return;
-      setResult(got);
-      setHistory((old) => [query, ...old.filter((one) => one !== query)].slice(0, 30));
-      // DDL / USE 之后树可能变了
-      if (/^\s*(create|drop|alter|use|rename)\b/i.test(query)) loadSchema();
-    } catch (e) {
-      if (live.current) { setErr(errOf(e)); setResult(null); }
-    } finally {
-      if (live.current) setRunning(false);
-    }
-  }, [sql, running, sessionId, limit, loadSchema]);
+  const run = useCallback(
+    async (text?: string) => {
+      const query = (text ?? sql).trim();
+      if (!query || running || queryId.current) return;
+      queryId.current = crypto.randomUUID();
+      onBusy(true);
+      stop(false);
+      setPreview(text || "");
+      setPage(0);
+      setResult(null);
+      setRunning(true);
+      setErr(null);
+      try {
+        const got = await invoke<DbResult>("db_query", { sessionId, queryId: queryId.current, sql: query, limit });
+        if (!live.current) return;
+        setResult(got);
+        setHistory((old) => [query, ...old.filter((one) => one !== query)].slice(0, 30));
+        // DDL / USE 之后树可能变了
+        if (/^\s*(create|drop|alter|use|rename)\b/i.test(query)) loadSchema();
+      } catch (e) {
+        if (live.current) {
+          setErr(errOf(e));
+          setResult(null);
+        }
+      } finally {
+        queryId.current = "";
+        if (live.current) {
+          onBusy(false);
+          setRunning(false);
+        }
+      }
+    },
+    [sql, running, sessionId, limit, loadSchema],
+  );
 
   const peekTable = (schemaName: string, table: string) => {
     const q = `SELECT * FROM ${quoteIdent(kind, schemaName)}.${quoteIdent(kind, table)} LIMIT 100`;
-    setSql(q);
     void run(q);
   };
 
   const onKey = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
-    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); void run(); }
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      void run();
+    }
   };
 
-  useEffect(() => { if (active) editor.current?.focus(); }, [active]);
+  useEffect(() => {
+    if (active) editor.current?.focus();
+  }, [active]);
 
   const shownSchemas = useMemo(() => {
     if (!schema) return [];
@@ -357,7 +577,9 @@ function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbCo
       <aside className="db-tree">
         <div className="db-tree-head">
           <input value={filter} placeholder="找表" spellCheck={false} onChange={(e) => setFilter(e.target.value)} />
-          <button className="icon-btn sm" type="button" title="重新读库表" onClick={loadSchema}><IconRefresh size={13} /></button>
+          <button className="icon-btn sm" type="button" title="重新读库表" onClick={loadSchema}>
+            <IconRefresh size={13} />
+          </button>
         </div>
         {schemaErr && <p className="st-err">{schemaErr}</p>}
         {!schema && !schemaErr && <p className="page-hint">读库表……</p>}
@@ -367,7 +589,11 @@ function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbCo
             const opened = !!openSchemas[one.name] || filter.trim() !== "";
             return (
               <li key={one.name}>
-                <button type="button" className={`db-schema ${one.current ? "current" : ""}`} onClick={() => setOpenSchemas((old) => ({ ...old, [one.name]: !opened }))}>
+                <button
+                  type="button"
+                  className={`db-schema ${one.current ? "current" : ""}`}
+                  onClick={() => setOpenSchemas((old) => ({ ...old, [one.name]: !opened }))}
+                >
                   {opened ? <IconChevronDown size={12} /> : <IconChevronRight size={12} />}
                   <IconDatabase size={12} />
                   <span>{one.name}</span>
@@ -377,8 +603,14 @@ function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbCo
                   <ul>
                     {one.tables.map((t) => (
                       <li key={t.name}>
-                        <button type="button" className={`db-table ${t.kind}`} title={`SELECT * FROM ${one.name}.${t.name} LIMIT 100`} onClick={() => peekTable(one.name, t.name)}>
-                          <i>{t.kind === "view" ? "V" : "T"}</i>{t.name}
+                        <button
+                          type="button"
+                          className={`db-table ${t.kind}`}
+                          title={`SELECT * FROM ${one.name}.${t.name} LIMIT 100`}
+                          onClick={() => peekTable(one.name, t.name)}
+                        >
+                          <i>{t.kind === "view" ? "V" : "T"}</i>
+                          {t.name}
                         </button>
                       </li>
                     ))}
@@ -403,27 +635,62 @@ function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbCo
           />
           <div className="db-toolbar">
             <button className="btn-primary sm" type="button" disabled={running || !sql.trim()} onClick={() => void run()}>
-              <IconPlay size={13} />{running ? "执行中……" : "执行"}
+              <IconPlay size={13} />
+              {running ? "执行中……" : "执行"}
             </button>
+            {running && (
+              <button
+                className="btn-ghost sm"
+                disabled={stopping}
+                onClick={() => {
+                  stop(true);
+                  invoke("db_cancel", { sessionId, queryId: queryId.current }).catch((e) => {
+                    stop(false);
+                    setErr(errOf(e));
+                  });
+                }}
+              >
+                {stopping ? "正在取消" : "取消查询"}
+              </button>
+            )}
             <label className="db-limit">
               最多
               <select className="enc-pick" value={limit} onChange={(e) => setLimit(Number(e.target.value))}>
-                {LIMITS.map((one) => <option key={one} value={one}>{one}</option>)}
+                {LIMITS.map((one) => (
+                  <option key={one} value={one}>
+                    {one}
+                  </option>
+                ))}
               </select>
               行
             </label>
             {history.length > 0 && (
-              <select className="enc-pick db-history" value="" onChange={(e) => { if (e.target.value) setSql(e.target.value); }}>
+              <select
+                className="enc-pick db-history"
+                value=""
+                onChange={(e) => {
+                  if (e.target.value) setSql(e.target.value);
+                }}
+              >
                 <option value="">最近跑过的……</option>
-                {history.map((one) => <option key={one} value={one}>{one.length > 80 ? `${one.slice(0, 80)}…` : one}</option>)}
+                {history.map((one) => (
+                  <option key={one} value={one}>
+                    {one.length > 80 ? `${one.slice(0, 80)}…` : one}
+                  </option>
+                ))}
               </select>
             )}
             <span className="foot-spacer" />
-            <span className="db-hint">Ctrl+Enter 执行 · 写操作会真的改数据，先想清楚</span>
+            <span className="db-hint">Ctrl+Enter 执行 · 仅展示首个结果集</span>
           </div>
         </div>
 
         <div className="db-result">
+          {preview && (
+            <p className="db-msg">
+              表预览 · <code>{preview}</code>
+            </p>
+          )}
           {err && (
             <div className="connect-error db-err">
               <b>{err.message}</b>
@@ -438,20 +705,38 @@ function SqlConsole({ sessionId, kind, active }: { sessionId: string; kind: DbCo
           {result && result.columns.length > 0 && (
             <>
               <p className="db-msg">
-                {result.rows.length} 行{result.truncated ? `（到 ${limit} 行上限就停了，后面还有）` : ""} · {result.columns.length} 列 · {result.elapsedMs} ms
+                {result.rows.length > 100 && (
+                  <>
+                    <button className="btn-ghost sm" disabled={!page} onClick={() => setPage(page - 1)}>
+                      上一页
+                    </button>{" "}
+                    {page + 1}/{Math.ceil(result.rows.length / 100)}{" "}
+                    <button
+                      className="btn-ghost sm"
+                      disabled={(page + 1) * 100 >= result.rows.length}
+                      onClick={() => setPage(page + 1)}
+                    >
+                      下一页
+                    </button>{" "}
+                  </>
+                )}
+                {result.rows.length} 行{result.truncated ? `（受行数或 8 MiB 上限限制）` : ""} · {result.columns.length} 列 ·{" "}
+                {result.elapsedMs} ms
               </p>
               <div className="db-grid-wrap">
                 <table className="st-table db-grid">
                   <thead>
                     <tr>
                       <th className="db-rownum">#</th>
-                      {result.columns.map((c, i) => <th key={`${i}-${c}`}>{c}</th>)}
+                      {result.columns.map((c, i) => (
+                        <th key={`${i}-${c}`}>{c}</th>
+                      ))}
                     </tr>
                   </thead>
                   <tbody>
-                    {result.rows.map((row, r) => (
+                    {result.rows.slice(page * 100, page * 100 + 100).map((row, r) => (
                       <tr key={r}>
-                        <td className="db-rownum">{r + 1}</td>
+                        <td className="db-rownum">{page * 100 + r + 1}</td>
                         {row.map((cell, c) => (
                           <td key={c} title={cell ?? "NULL"}>
                             {cell === null ? <i className="db-null">NULL</i> : cell}
@@ -491,65 +776,84 @@ function RedisConsole({ sessionId, active }: { sessionId: string; active: boolea
   const live = useRef(true);
   useEffect(() => {
     live.current = true;
-    return () => { live.current = false; };
+    return () => {
+      live.current = false;
+    };
   }, []);
 
-  const scan = useCallback(async (fresh: boolean) => {
-    if (scanning) return;
-    setScanning(true);
-    setScanErr(null);
-    try {
-      const got = await invoke<RedisScan>("redis_scan", { sessionId, pattern, cursor: fresh ? 0 : cursor ?? 0, count: 200 });
-      if (!live.current) return;
-      setKeys((old) => (fresh ? got.keys : [...old, ...got.keys]));
-      setCursor(got.cursor === 0 ? null : got.cursor);
-    } catch (e) {
-      if (live.current) setScanErr(errOf(e).message);
-    } finally {
-      if (live.current) setScanning(false);
-    }
-  }, [scanning, sessionId, pattern, cursor]);
-  useEffect(() => { void scan(true); /* 首次 */ // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [sessionId]);
-
-  const look = useCallback(async (key: string) => {
-    setPicked(key);
-    setPeekErr(null);
-    try {
-      const got = await invoke<RedisPeek>("redis_peek", { sessionId, key });
-      if (live.current) setPeek(got);
-    } catch (e) {
-      if (live.current) { setPeek(null); setPeekErr(errOf(e).message); }
-    }
-  }, [sessionId]);
-
-  const runLine = useCallback(async (text?: string) => {
-    const cmd = (text ?? line).trim();
-    if (!cmd || running) return;
-    const args = splitArgs(cmd);
-    if (args.length === 0) return;
-    setRunning(true);
-    const started = Date.now();
-    try {
-      const out = await invoke<unknown>("redis_command", { sessionId, args });
-      if (!live.current) return;
-      setLog((old) => [{ cmd, out, ms: Date.now() - started }, ...old].slice(0, 50));
-      // 改了 key 的话让左边和预览跟上
-      if (picked && args.slice(1).includes(picked)) void look(picked);
-    } catch (e) {
-      if (live.current) setLog((old) => [{ cmd, out: null, err: errOf(e).message, ms: Date.now() - started }, ...old].slice(0, 50));
-    } finally {
-      if (live.current) {
-        setRunning(false);
-        setHistory((old) => [cmd, ...old.filter((one) => one !== cmd)].slice(0, 50));
-        setHistAt(-1);
-        setLine("");
+  const scan = useCallback(
+    async (fresh: boolean) => {
+      if (scanning) return;
+      setScanning(true);
+      setScanErr(null);
+      try {
+        const got = await invoke<RedisScan>("redis_scan", { sessionId, pattern, cursor: fresh ? 0 : (cursor ?? 0), count: 200 });
+        if (!live.current) return;
+        setKeys((old) => (fresh ? got.keys : [...old, ...got.keys]));
+        setCursor(got.cursor === 0 ? null : got.cursor);
+      } catch (e) {
+        if (live.current) setScanErr(errOf(e).message);
+      } finally {
+        if (live.current) setScanning(false);
       }
-    }
-  }, [line, running, sessionId, picked, look]);
+    },
+    [scanning, sessionId, pattern, cursor],
+  );
+  useEffect(() => {
+    void scan(true); /* 首次 */ // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [sessionId]);
+
+  const look = useCallback(
+    async (key: string) => {
+      setPicked(key);
+      setPeekErr(null);
+      try {
+        const got = await invoke<RedisPeek>("redis_peek", { sessionId, key });
+        if (live.current) setPeek(got);
+      } catch (e) {
+        if (live.current) {
+          setPeek(null);
+          setPeekErr(errOf(e).message);
+        }
+      }
+    },
+    [sessionId],
+  );
+
+  const runLine = useCallback(
+    async (text?: string) => {
+      const cmd = (text ?? line).trim();
+      if (!cmd || running) return;
+      const args = splitArgs(cmd);
+      if (args.length === 0) return;
+      setRunning(true);
+      const started = Date.now();
+      try {
+        const out = await invoke<unknown>("redis_command", { sessionId, args });
+        if (!live.current) return;
+        setLog((old) => [{ cmd, out, ms: Date.now() - started }, ...old].slice(0, 50));
+        // 改了 key 的话让左边和预览跟上
+        if (picked && args.slice(1).includes(picked)) void look(picked);
+      } catch (e) {
+        if (live.current) setLog((old) => [{ cmd, out: null, err: errOf(e).message, ms: Date.now() - started }, ...old].slice(0, 50));
+      } finally {
+        if (live.current) {
+          setRunning(false);
+          setHistory((old) => [cmd, ...old.filter((one) => one !== cmd)].slice(0, 50));
+          setHistAt(-1);
+          setLine("");
+        }
+      }
+    },
+    [line, running, sessionId, picked, look],
+  );
 
   const onKey = (e: React.KeyboardEvent<HTMLInputElement>) => {
-    if (e.key === "Enter" && !e.nativeEvent.isComposing) { e.preventDefault(); void runLine(); return; }
+    if (e.key === "Enter" && !e.nativeEvent.isComposing) {
+      e.preventDefault();
+      void runLine();
+      return;
+    }
     if (e.key === "ArrowUp" && history.length > 0) {
       e.preventDefault();
       const next = Math.min(histAt + 1, history.length - 1);
@@ -564,7 +868,9 @@ function RedisConsole({ sessionId, active }: { sessionId: string; active: boolea
     }
   };
 
-  useEffect(() => { if (active) input.current?.focus(); }, [active]);
+  useEffect(() => {
+    if (active) input.current?.focus();
+  }, [active]);
 
   return (
     <div className="db-body">
@@ -575,15 +881,24 @@ function RedisConsole({ sessionId, active }: { sessionId: string; active: boolea
             spellCheck={false}
             placeholder="key 的模式，比如 user:*"
             onChange={(e) => setPattern(e.target.value)}
-            onKeyDown={(e) => { if (e.key === "Enter" && !e.nativeEvent.isComposing) void scan(true); }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && !e.nativeEvent.isComposing) void scan(true);
+            }}
           />
-          <button className="icon-btn sm" type="button" title="扫一遍" disabled={scanning} onClick={() => void scan(true)}><IconRefresh size={13} /></button>
+          <button className="icon-btn sm" type="button" title="扫一遍" disabled={scanning} onClick={() => void scan(true)}>
+            <IconRefresh size={13} />
+          </button>
         </div>
         {scanErr && <p className="st-err">{scanErr}</p>}
         <ul className="redis-list">
           {keys.map((one) => (
             <li key={one.key}>
-              <button type="button" className={`redis-key ${picked === one.key ? "on" : ""}`} title={one.key} onClick={() => void look(one.key)}>
+              <button
+                type="button"
+                className={`redis-key ${picked === one.key ? "on" : ""}`}
+                title={one.key}
+                onClick={() => void look(one.key)}
+              >
                 <i className={`kind-badge ${one.kind}`}>{one.kind}</i>
                 <span>{one.key}</span>
                 <small>{fmtTtl(one.ttl)}</small>
@@ -605,10 +920,27 @@ function RedisConsole({ sessionId, active }: { sessionId: string; active: boolea
             <header>
               <b>{picked}</b>
               {peek && <span className="kind-badge">{peek.kind}</span>}
-              {peek && <small>{fmtTtl(peek.ttl)} · {peek.kind === "string" ? `${peek.len} 字节` : `${peek.len} 项`}{peek.truncated ? "（只显示前面一部分）" : ""}</small>}
+              {peek && (
+                <small>
+                  {fmtTtl(peek.ttl)} · {peek.kind === "string" ? `${peek.len} 字节` : `${peek.len} 项`}
+                  {peek.truncated ? "（只显示前面一部分）" : ""}
+                </small>
+              )}
               <span className="foot-spacer" />
-              <button className="icon-btn sm" type="button" title="刷新" onClick={() => void look(picked)}><IconRefresh size={13} /></button>
-              <button className="icon-btn sm" type="button" title="关掉预览" onClick={() => { setPicked(null); setPeek(null); }}><IconX size={13} /></button>
+              <button className="icon-btn sm" type="button" title="刷新" onClick={() => void look(picked)}>
+                <IconRefresh size={13} />
+              </button>
+              <button
+                className="icon-btn sm"
+                type="button"
+                title="关掉预览"
+                onClick={() => {
+                  setPicked(null);
+                  setPeek(null);
+                }}
+              >
+                <IconX size={13} />
+              </button>
             </header>
             {peekErr && <p className="st-err">{peekErr}</p>}
             {peek && <RedisValue kind={peek.kind} value={peek.value} />}
@@ -623,19 +955,30 @@ function RedisConsole({ sessionId, active }: { sessionId: string; active: boolea
               value={line}
               spellCheck={false}
               placeholder="敲 Redis 命令，比如 GET user:1 · ↑↓ 翻历史"
-              onChange={(e) => { setLine(e.target.value); setHistAt(-1); }}
+              onChange={(e) => {
+                setLine(e.target.value);
+                setHistAt(-1);
+              }}
               onKeyDown={onKey}
             />
             <button className="btn-primary sm" type="button" disabled={running || !line.trim()} onClick={() => void runLine()}>
-              <IconPlay size={13} />执行
+              <IconPlay size={13} />
+              执行
             </button>
           </div>
           <div className="redis-log">
             {log.length === 0 && <p className="page-hint">输出在这儿显示。左边点一个 key 能看内容。</p>}
             {log.map((one, i) => (
               <div className={`redis-entry ${one.err ? "bad" : ""}`} key={`${i}-${one.cmd}`}>
-                <div className="redis-entry-cmd"><code>&gt; {one.cmd}</code><small>{one.ms} ms</small></div>
-                {one.err ? <pre className="redis-out bad">{one.err}</pre> : <pre className="redis-out">{JSON.stringify(one.out, null, 2)}</pre>}
+                <div className="redis-entry-cmd">
+                  <code>&gt; {one.cmd}</code>
+                  <small>{one.ms} ms</small>
+                </div>
+                {one.err ? (
+                  <pre className="redis-out bad">{one.err}</pre>
+                ) : (
+                  <pre className="redis-out">{JSON.stringify(one.out, null, 2)}</pre>
+                )}
               </div>
             ))}
           </div>
@@ -655,8 +998,20 @@ function RedisValue({ kind, value }: { kind: string; value: unknown }) {
     return (
       <div className="db-grid-wrap">
         <table className="st-table db-grid">
-          <thead><tr><th>{kind === "hash" ? "字段" : "成员"}</th><th>{kind === "hash" ? "值" : "分数"}</th></tr></thead>
-          <tbody>{pairs.map(([k, v], i) => <tr key={i}><td>{String(k)}</td><td>{String(v)}</td></tr>)}</tbody>
+          <thead>
+            <tr>
+              <th>{kind === "hash" ? "字段" : "成员"}</th>
+              <th>{kind === "hash" ? "值" : "分数"}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {pairs.map(([k, v], i) => (
+              <tr key={i}>
+                <td>{String(k)}</td>
+                <td>{String(v)}</td>
+              </tr>
+            ))}
+          </tbody>
         </table>
       </div>
     );
@@ -665,8 +1020,20 @@ function RedisValue({ kind, value }: { kind: string; value: unknown }) {
     return (
       <div className="db-grid-wrap">
         <table className="st-table db-grid">
-          <thead><tr><th className="db-rownum">#</th><th>值</th></tr></thead>
-          <tbody>{list.map((v, i) => <tr key={i}><td className="db-rownum">{i}</td><td>{String(v)}</td></tr>)}</tbody>
+          <thead>
+            <tr>
+              <th className="db-rownum">#</th>
+              <th>值</th>
+            </tr>
+          </thead>
+          <tbody>
+            {list.map((v, i) => (
+              <tr key={i}>
+                <td className="db-rownum">{i}</td>
+                <td>{String(v)}</td>
+              </tr>
+            ))}
+          </tbody>
         </table>
       </div>
     );

@@ -46,6 +46,7 @@ pub struct Listing {
 #[derive(serde::Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TextFile {
+    pub digest: String,
     pub path: String,
     pub name: String,
     pub content: String,
@@ -66,7 +67,11 @@ pub struct TextFile {
 /// 网页里的 textarea 会把换行统一成 \n，不记一笔的话，
 /// 存回去整个文件的行尾就都被悄悄改了 —— git 上看就是「全文件都动过」。
 pub(crate) fn newline_of(text: &str) -> &'static str {
-    if text.contains("\r\n") { "crlf" } else { "lf" }
+    if text.contains("\r\n") {
+        "crlf"
+    } else {
+        "lf"
+    }
 }
 
 /// 存回去之前把换行还原成原来那种
@@ -92,7 +97,12 @@ pub(crate) fn to_text(bytes: Vec<u8>, label: Option<&str>) -> Result<crate::enco
 }
 
 /// 编辑器保存时把文本按读入时的换行、编码、BOM 还原成字节
-pub(crate) fn to_bytes(content: &str, encoding: Option<&str>, newline: Option<&str>, bom: bool) -> Result<Vec<u8>, SshError> {
+pub(crate) fn to_bytes(
+    content: &str,
+    encoding: Option<&str>,
+    newline: Option<&str>,
+    bom: bool,
+) -> Result<Vec<u8>, SshError> {
     let text = restore_newlines(content, newline);
     crate::encoding::encode(&text, crate::encoding::resolve(encoding), bom).map_err(|m| SshError::plain(&m))
 }
@@ -114,8 +124,9 @@ struct Progress {
 /// session_id -> SFTP 子会话
 #[derive(Default)]
 pub struct SftpState {
-    sessions: Mutex<HashMap<String, Arc<SftpSession>>>,
+    sessions: Mutex<HashMap<String, Arc<tokio::sync::OnceCell<Arc<SftpSession>>>>>,
     /// 用户点了取消的那些任务 id；传输循环每块看一眼
+    paused: Mutex<std::collections::HashSet<String>>,
     cancelled: Mutex<std::collections::HashSet<String>>,
 }
 
@@ -123,6 +134,7 @@ pub struct SftpState {
 pub async fn drop_session(app: &AppHandle, session_id: &str) {
     if let Some(state) = app.try_state::<SftpState>() {
         state.sessions.lock().await.remove(session_id);
+        state.paused.lock().await.remove(session_id);
     }
     if let Some(state) = app.try_state::<crate::tunnel::TunnelState>() {
         state.drop_session(session_id).await;
@@ -144,6 +156,17 @@ async fn take_cancel(state: &SftpState, task_id: &str) -> bool {
     state.cancelled.lock().await.remove(task_id)
 }
 
+#[tauri::command]
+pub async fn sftp_pause(state: tauri::State<'_, SftpState>, session_id: String, paused: bool) -> Result<(), SshError> {
+    let mut ids = state.paused.lock().await;
+    if paused {
+        ids.insert(session_id);
+    } else {
+        ids.remove(&session_id);
+    }
+    Ok(())
+}
+
 async fn is_cancelled(state: &SftpState, task_id: &str) -> bool {
     state.cancelled.lock().await.contains(task_id)
 }
@@ -154,34 +177,20 @@ pub(crate) async fn session_of(
     ssh: &SshState,
     session_id: &str,
 ) -> Result<Arc<SftpSession>, SshError> {
-    let mut map = sftp_state.sessions.lock().await;
-    if let Some(existing) = map.get(session_id) {
-        return Ok(existing.clone());
-    }
+    let cell = sftp_state.sessions.lock().await.entry(session_id.into()).or_default().clone();
+    cell.get_or_try_init(|| async {
+        let handle = ssh.handle_of(session_id).await.ok_or_else(|| SshError::plain("SSH 会话不在了，先重新连接"))?;
 
-    let handle = ssh
-        .handle_of(session_id)
-        .await
-        .ok_or_else(|| SshError::plain("SSH 会话不在了，先重新连接"))?;
+        // 只借一下锁：通道开出来就还，别把整条 SFTP 会话的生命周期压在锁上
+        let channel =
+            handle.lock().await.channel_open_session().await.map_err(|e| SshError::new("打开文件通道失败", e))?;
+        channel.request_subsystem(true, "sftp").await.map_err(|e| SshError::new("服务器没开 SFTP 子系统", e))?;
+        let session = SftpSession::new(channel.into_stream()).await.map_err(|e| SshError::new("SFTP 握手失败", e))?;
 
-    // 只借一下锁：通道开出来就还，别把整条 SFTP 会话的生命周期压在锁上
-    let channel = handle
-        .lock()
-        .await
-        .channel_open_session()
-        .await
-        .map_err(|e| SshError::new("打开文件通道失败", e))?;
-    channel
-        .request_subsystem(true, "sftp")
-        .await
-        .map_err(|e| SshError::new("服务器没开 SFTP 子系统", e))?;
-    let session = SftpSession::new(channel.into_stream())
-        .await
-        .map_err(|e| SshError::new("SFTP 握手失败", e))?;
-
-    let session = Arc::new(session);
-    map.insert(session_id.to_string(), session.clone());
-    Ok(session)
+        Ok(Arc::new(session))
+    })
+    .await
+    .cloned()
 }
 
 fn join_remote(dir: &str, name: &str) -> String {
@@ -215,15 +224,9 @@ pub async fn sftp_list(
     let sftp = session_of(&state, &ssh, &session_id).await?;
     let target = if path.trim().is_empty() { ".".to_string() } else { path };
 
-    let canonical = sftp
-        .canonicalize(target.clone())
-        .await
-        .map_err(|e| SshError::new("这个目录进不去", e))?;
+    let canonical = sftp.canonicalize(target.clone()).await.map_err(|e| SshError::new("这个目录进不去", e))?;
 
-    let dir = sftp
-        .read_dir(canonical.clone())
-        .await
-        .map_err(|e| SshError::new("读不了这个目录，可能没权限", e))?;
+    let dir = sftp.read_dir(canonical.clone()).await.map_err(|e| SshError::new("读不了这个目录，可能没权限", e))?;
 
     let mut entries: Vec<Entry> = dir
         .map(|item| {
@@ -294,9 +297,7 @@ pub(crate) fn sort_entries(entries: &mut [Entry]) {
     // 目录在前，其余按名字（不区分大小写）
     entries.sort_by(|a, b| {
         let rank = |k: &str| if k == "dir" { 0 } else { 1 };
-        rank(a.kind)
-            .cmp(&rank(b.kind))
-            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+        rank(a.kind).cmp(&rank(b.kind)).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
     });
 }
 
@@ -332,9 +333,7 @@ pub async fn sftp_remove(
     path: String,
 ) -> Result<(), SshError> {
     let sftp = session_of(&state, &ssh, &session_id).await?;
-    remove_recursive(&sftp, path)
-        .await
-        .map_err(|e| SshError::new("删除失败", e))
+    remove_recursive(&sftp, path).await.map_err(|e| SshError::new("删除失败", e))
 }
 
 fn remove_recursive<'a>(
@@ -410,10 +409,7 @@ fn copy_remote<'a>(
         dst.shutdown().await.ok();
         // 权限跟着一起带过去，可执行文件复制完还是可执行的
         if let Some(mode) = meta.permissions {
-            let attrs = russh_sftp::protocol::FileAttributes {
-                permissions: Some(mode),
-                ..Default::default()
-            };
+            let attrs = russh_sftp::protocol::FileAttributes { permissions: Some(mode), ..Default::default() };
             let _ = sftp.set_metadata(to, attrs).await;
         }
         Ok(())
@@ -442,9 +438,7 @@ pub async fn sftp_copy(
         }
     }
 
-    copy_remote(&sftp, from, target.clone())
-        .await
-        .map_err(|e| SshError::new("复制失败", e))?;
+    copy_remote(&sftp, from, target.clone()).await.map_err(|e| SshError::new("复制失败", e))?;
     Ok(target)
 }
 
@@ -474,11 +468,7 @@ fn emit_progress(
 }
 
 fn file_name_of(path: &str) -> String {
-    path.trim_end_matches(['/', '\\'])
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(path)
-        .to_string()
+    path.trim_end_matches(['/', '\\']).rsplit(['/', '\\']).next().unwrap_or(path).to_string()
 }
 
 /// 读远程文本文件，交给内置编辑器
@@ -491,22 +481,18 @@ pub async fn sftp_read_text(
     encoding: Option<String>,
 ) -> Result<TextFile, SshError> {
     let sftp = session_of(&state, &ssh, &session_id).await?;
-    let meta = sftp
-        .metadata(path.clone())
-        .await
-        .map_err(|e| SshError::new("读不到这个文件", e))?;
+    let meta = sftp.metadata(path.clone()).await.map_err(|e| SshError::new("读不到这个文件", e))?;
     let size = meta.size.unwrap_or(0);
     if size > MAX_EDIT_BYTES {
         return Err(SshError::plain("文件太大（超过 2MB），编辑器不开，用下载吧"));
     }
 
-    let bytes = sftp
-        .read(path.clone())
-        .await
-        .map_err(|e| SshError::new("打不开这个文件，可能没权限", e))?;
+    let bytes = sftp.read(path.clone()).await.map_err(|e| SshError::new("打不开这个文件，可能没权限", e))?;
 
+    let digest = fingerprint(&bytes);
     let decoded = to_text(bytes, encoding.as_deref())?;
     Ok(TextFile {
+        digest,
         name: file_name_of(&path),
         newline: newline_of(&decoded.text),
         size,
@@ -519,18 +505,120 @@ pub async fn sftp_read_text(
         path,
     })
 }
+pub(crate) fn fingerprint(data: &[u8]) -> String {
+    use sha2::Digest;
+    format!("{:x}", sha2::Sha256::digest(data))
+}
 
-/// 编辑器保存 → 写回远程。
-///
-/// 原地覆盖，权限属主和 inode 都不动 —— 改 `/etc` 底下的配置文件时这点很要紧
-/// （写临时文件再改名会把属主和权限换掉，而 SFTP 的 rename 在 OpenSSH 上
-/// 又不允许覆盖已存在的文件，绕不过去）。
-///
-/// 换来的代价是写到一半断线会留个半截文件，所以写完立刻回读一次大小对账，
-/// 对不上就明说，不让用户以为存好了。
-///
-/// `expect_mtime` 是打开这个文件时的修改时间：对不上说明别人（或你自己在
-/// 另一个标签）动过，先停下来问一句，别把人家的改动盖了。
+#[derive(serde::Serialize)]
+pub struct Saved {
+    pub mtime: u64,
+    pub digest: String,
+    pub size: u64,
+}
+
+use russh_sftp::protocol::{FileAttributes, OpenFlags};
+type RemoteFile = russh_sftp::client::fs::File;
+async fn remote_info(s: &SftpSession, path: &str) -> Result<Option<FileAttributes>, SshError> {
+    if !s.try_exists(path).await.map_err(|e| SshError::new("检查远程路径失败", e))? {
+        return Ok(None);
+    }
+    let m = s.symlink_metadata(path).await.map_err(|e| SshError::new("读取目标属性失败", e))?;
+    if m.is_symlink() {
+        return Err(SshError::plain("目标是链接，请选择实际路径"));
+    }
+    Ok(Some(m))
+}
+fn stamp(m: &FileAttributes) -> Stat {
+    Stat { size: m.size.unwrap_or(0), mtime: m.mtime.unwrap_or(0) as u64, is_dir: m.is_dir() }
+}
+fn check_target(
+    now: Option<Stat>,
+    expected: &Option<Stat>,
+    overwrite: bool,
+    resume: u64,
+    total: u64,
+) -> Result<(), SshError> {
+    if now != *expected || now.as_ref().is_some_and(|m| m.is_dir || (!overwrite && resume == 0)) {
+        return Err(SshError::plain("目标已变化或未确认覆盖，请重新选择文件"));
+    }
+    if resume > 0 && (resume >= total || now.is_none_or(|m| m.size != resume)) {
+        return Err(SshError::plain("续传位置已失效，请重新检查目标文件"));
+    }
+    Ok(())
+}
+fn sibling(path: &str, suffix: &str) -> String {
+    let dir = path.rfind('/').map_or("", |at| &path[..=at]);
+    format!("{dir}.azterm-{}.{suffix}", uuid::Uuid::new_v4())
+}
+async fn stage_remote(s: &SftpSession, path: &str) -> Result<(String, RemoteFile), SshError> {
+    let tmp = sibling(path, "part");
+    let file = s
+        .open_with_flags_and_attributes(
+            tmp.clone(),
+            OpenFlags::WRITE | OpenFlags::CREATE | OpenFlags::EXCLUDE,
+            FileAttributes { permissions: Some(0o600), ..Default::default() },
+        )
+        .await
+        .map_err(|e| SshError::new("无法在同目录创建临时文件", e))?;
+    Ok((tmp, file))
+}
+// SFTP v3 没有通用的覆盖式 rename。先隔离原件，提交失败时回滚，并保留恢复路径。
+async fn publish(
+    s: &SftpSession,
+    path: &str,
+    tmp: &str,
+    before: Option<&FileAttributes>,
+    size: u64,
+) -> Result<u64, SshError> {
+    let m = s.metadata(tmp).await.map_err(|e| SshError::new("检查临时文件失败", e))?;
+    if m.size != Some(size) {
+        return Err(SshError::plain("临时文件长度不符，取消替换"));
+    }
+    if let Some(old) = before {
+        if !old.is_regular() {
+            return Err(SshError::plain("只允许替换普通文件"));
+        }
+        let attrs = FileAttributes {
+            permissions: old.permissions.map(|p| p & 0o777),
+            uid: old.uid.filter(|_| (old.uid, old.gid) != (m.uid, m.gid)),
+            gid: old.gid.filter(|_| (old.uid, old.gid) != (m.uid, m.gid)),
+            ..Default::default()
+        };
+        if old.permissions.is_none_or(|p| p & 0o7000 != 0) {
+            return Err(SshError::plain("原权限未知或包含特殊权限，已停止替换"));
+        }
+        s.set_metadata(tmp, attrs).await.map_err(|e| SshError::new("无法保留原属主或权限，取消替换", e))?;
+        let saved = s.metadata(tmp).await.map_err(|e| SshError::new("复核新文件权限失败", e))?;
+        if (saved.uid, saved.gid, saved.permissions.map(|p| p & 0o7777))
+            != (old.uid, old.gid, old.permissions.map(|p| p & 0o7777))
+        {
+            return Err(SshError::plain("属主或权限不一致，已停止替换"));
+        }
+    }
+    if remote_info(s, path).await?.as_ref().map(stamp) != before.map(stamp) {
+        return Err(SshError::plain("传输期间目标已变化，取消替换"));
+    }
+    let backup = sibling(path, "bak");
+    if before.is_some() {
+        s.rename(path, backup.as_str())
+            .await
+            .map_err(|e| SshError::new(&format!("未确认备份成功，请检查 {backup}"), e))?;
+    }
+    if let Err(e) = s.rename(tmp, path).await {
+        if before.is_some() && s.rename(backup.as_str(), path).await.is_err() {
+            return Err(SshError::new(&format!("替换未确认，请从 {backup} 恢复原件"), e));
+        }
+        return Err(SshError::new("替换失败", e));
+    }
+    if before.is_some() {
+        s.remove_file(backup.as_str())
+            .await
+            .map_err(|e| SshError::new(&format!("写入已完成，原件仍在 {backup}"), e))?;
+    }
+    Ok(m.mtime.unwrap_or(0) as u64)
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn sftp_write_text(
@@ -542,49 +630,46 @@ pub async fn sftp_write_text(
     encoding: Option<String>,
     newline: Option<String>,
     expect_mtime: Option<u64>,
+    expect_digest: Option<String>,
     force: Option<bool>,
     bom: Option<bool>,
-) -> Result<u64, SshError> {
-    let sftp = session_of(&state, &ssh, &session_id).await?;
-
-    if !force.unwrap_or(false) {
-        if let Some(expected) = expect_mtime.filter(|one| *one > 0) {
-            let now = sftp.metadata(path.clone()).await.ok().and_then(|m| m.mtime).unwrap_or(0) as u64;
-            if now > 0 && now != expected {
-                return Err(SshError::stale(now));
+) -> Result<Saved, SshError> {
+    let s = session_of(&state, &ssh, &session_id).await?;
+    let before = remote_info(&s, &path).await?.ok_or_else(|| SshError::plain("原文件已不存在"))?;
+    let now = stamp(&before);
+    let bytes = to_bytes(&content, encoding.as_deref(), newline.as_deref(), bom.unwrap_or(false))?;
+    if bytes.len() as u64 > MAX_EDIT_BYTES || now.size > MAX_EDIT_BYTES {
+        return Err(SshError::plain("文件超过编辑上限"));
+    }
+    let (tmp, mut out) = stage_remote(&s, &path).await?;
+    let result = async {
+        out.write_all(&bytes).await.map_err(io_error)?;
+        out.flush().await.map_err(io_error)?;
+        out.shutdown().await.map_err(io_error)?;
+        if !force.unwrap_or(false) {
+            let mut current = Vec::new();
+            s.open(&path)
+                .await
+                .map_err(|e| SshError::new("复核原件失败", e))?
+                .take(MAX_EDIT_BYTES + 1)
+                .read_to_end(&mut current)
+                .await
+                .map_err(io_error)?;
+            if expect_mtime.is_some_and(|t| t != now.mtime) || expect_digest.as_deref() != Some(&fingerprint(&current))
+            {
+                return Err(SshError::stale(now.mtime));
             }
         }
+        let size = bytes.len() as u64;
+        let mtime = publish(&s, &path, &tmp, Some(&before), size).await?;
+        Ok(Saved { mtime, digest: fingerprint(&bytes), size })
     }
-
-    // 按读进来时那种编码、那种换行、有没有 BOM 存回去
-    let bytes = to_bytes(&content, encoding.as_deref(), newline.as_deref(), bom.unwrap_or(false))?;
-    let wrote = bytes.len() as u64;
-
-    // 不能用 `sftp.write()`：它只带 WRITE 标志，不 TRUNCATE，内容变短时旧文件的尾巴
-    // 会原样留在服务器上。这里自己开句柄：WRITE | TRUNCATE，不带 CREATE，
-    // 保持"文件不在就报错"的语义。写完 flush 一次，把服务器端的写失败真正接住。
-    {
-        use russh_sftp::protocol::OpenFlags;
-        let mut file = sftp
-            .open_with_flags(path.clone(), OpenFlags::WRITE | OpenFlags::TRUNCATE)
-            .await
-            .map_err(|e| SshError::new("写不回去，多半是没有写权限", e))?;
-        file.write_all(&bytes)
-            .await
-            .map_err(|e| SshError::new("写到一半出错了", e))?;
-        file.flush().await.map_err(|e| SshError::new("写到一半出错了", e))?;
-        file.shutdown().await.map_err(|e| SshError::new("写完没能正常关掉文件", e))?;
+    .await;
+    drop(out);
+    if result.is_err() {
+        let _ = s.remove_file(tmp).await;
     }
-
-    let after = sftp.metadata(path).await.ok();
-    if let Some(size) = after.as_ref().and_then(|m| m.size) {
-        if size != wrote {
-            return Err(SshError::plain(
-                "写进去的字节数跟应该写的对不上，文件可能只写了一半 —— 别关这个标签，检查一下服务器上的文件",
-            ));
-        }
-    }
-    Ok(after.and_then(|m| m.mtime).unwrap_or(0) as u64)
+    result
 }
 
 /// 在远程建一个空文件（同名的就不动，免得把人家内容清了）
@@ -620,25 +705,17 @@ pub async fn sftp_chmod(
     mode: u32,
 ) -> Result<u32, SshError> {
     let sftp = session_of(&state, &ssh, &session_id).await?;
-    let old = sftp
-        .metadata(path.clone())
-        .await
-        .map_err(|e| SshError::new("读不到当前权限", e))?;
+    let old = sftp.metadata(path.clone()).await.map_err(|e| SshError::new("读不到当前权限", e))?;
     let type_bits = old.permissions.unwrap_or(0) & !0o7777;
     let next = type_bits | (mode & 0o7777);
 
-    let attrs = russh_sftp::protocol::FileAttributes {
-        permissions: Some(next),
-        ..Default::default()
-    };
-    sftp.set_metadata(path, attrs)
-        .await
-        .map_err(|e| SshError::new("改权限失败，多半不是你的文件", e))?;
+    let attrs = russh_sftp::protocol::FileAttributes { permissions: Some(next), ..Default::default() };
+    sftp.set_metadata(path, attrs).await.map_err(|e| SshError::new("改权限失败，多半不是你的文件", e))?;
     Ok(next & 0o7777)
 }
 
 /// 目标位置上已经有的那个东西长什么样 —— 传输前拿它跟源文件摆在一起给用户看
-#[derive(serde::Serialize)]
+#[derive(serde::Serialize, serde::Deserialize, Debug, PartialEq, Clone)]
 #[serde(rename_all = "camelCase")]
 pub struct Stat {
     pub size: u64,
@@ -657,18 +734,152 @@ pub async fn sftp_stat(
     let sftp = session_of(&state, &ssh, &session_id).await?;
     let mut out = Vec::with_capacity(paths.len());
     for path in paths {
-        out.push(sftp.metadata(path).await.ok().map(|m| Stat {
-            size: m.size.unwrap_or(0),
-            mtime: m.mtime.unwrap_or(0) as u64,
-            is_dir: m.is_dir(),
-        }));
+        out.push(remote_info(&sftp, &path).await?.as_ref().map(stamp));
     }
     Ok(out)
 }
 
-/// 远程 → 本地。
-/// `overwrite` 不是 true 时，目标已存在就直接报错 ——
-/// 用户没在覆盖确认框上点过头的文件，一个字节都不动。
+fn io_error(e: std::io::Error) -> SshError {
+    SshError::new("文件读写未完成", e)
+}
+async fn verify_prefix(
+    a: &mut (impl tokio::io::AsyncRead + Unpin),
+    b: &mut (impl tokio::io::AsyncRead + Unpin),
+    n: usize,
+    buf: &mut [u8],
+    other: &mut [u8],
+) -> Result<(), SshError> {
+    a.read_exact(&mut buf[..n]).await.map_err(io_error)?;
+    b.read_exact(&mut other[..n]).await.map_err(io_error)?;
+    if buf[..n] != other[..n] {
+        return Err(SshError::plain("两端文件前缀不同，已停止续传并保留原件"));
+    }
+    Ok(())
+}
+
+struct CopyJob<'a> {
+    app: &'a AppHandle,
+    state: &'a SftpState,
+    sid: &'a str,
+    id: &'a str,
+    name: &'a str,
+    total: u64,
+    direction: &'static str,
+}
+impl CopyJob<'_> {
+    async fn check(&self) -> Result<(), SshError> {
+        loop {
+            if is_cancelled(self.state, self.id).await {
+                return Err(SshError::plain("已取消"));
+            }
+            if !self.state.paused.lock().await.contains(self.sid) {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(180)).await;
+        }
+        Ok(())
+    }
+    async fn stream(
+        &self,
+        mut source: impl tokio::io::AsyncRead + Unpin,
+        mut prefix: Option<impl tokio::io::AsyncRead + Unpin>,
+        resume: u64,
+        out: &mut (impl tokio::io::AsyncWrite + Unpin),
+    ) -> Result<(), SshError> {
+        let mut buf = vec![0; 65536];
+        let mut other = buf.clone();
+        let mut done = 0;
+        let mut marker = 0;
+        loop {
+            self.check().await?;
+            let n = if done < resume {
+                let n = (resume - done).min(buf.len() as u64) as usize;
+                verify_prefix(
+                    &mut source,
+                    prefix.as_mut().ok_or_else(|| SshError::plain("续传原件已丢失"))?,
+                    n,
+                    &mut buf,
+                    &mut other,
+                )
+                .await?;
+                n
+            } else {
+                source.read(&mut buf).await.map_err(io_error)?
+            };
+            if n == 0 {
+                break;
+            }
+            done += n as u64;
+            if done > self.total {
+                return Err(SshError::plain("源文件在传输期间变化"));
+            }
+            out.write_all(&buf[..n]).await.map_err(io_error)?;
+            if done - marker >= 262144 {
+                marker = done;
+                emit_progress(self.app, self.sid, self.id, self.name, done, self.total, self.direction, false);
+            }
+        }
+        if done != self.total {
+            return Err(SshError::plain("源文件长度变化，取消替换"));
+        }
+        out.flush().await.map_err(io_error)?;
+        out.shutdown().await.map_err(io_error)?;
+        self.check().await
+    }
+    async fn finish(&self, result: Result<(), SshError>) -> Result<(), SshError> {
+        take_cancel(self.state, self.id).await;
+        if result.is_ok() {
+            emit_progress(self.app, self.sid, self.id, self.name, self.total, self.total, self.direction, true)
+        }
+        result
+    }
+}
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+pub async fn sftp_upload(
+    app: AppHandle,
+    state: tauri::State<'_, SftpState>,
+    ssh: tauri::State<'_, SshState>,
+    session_id: String,
+    task_id: String,
+    remote_path: String,
+    local_path: String,
+    overwrite: bool,
+    resume: u64,
+    expected: Option<Stat>,
+) -> Result<(), SshError> {
+    let s = session_of(&state, &ssh, &session_id).await?;
+    let name = file_name_of(&remote_path);
+    let path = std::path::Path::new(&local_path);
+    let remote = remote_info(&s, &remote_path).await?;
+    let local = crate::localfs::stat_path(path)?;
+    let source = local.clone().filter(|m| !m.is_dir).ok_or_else(|| SshError::plain("未找到源文件"))?;
+    let total = source.size;
+    check_target(remote.as_ref().map(stamp), &expected, overwrite, resume, total)?;
+    let job = CopyJob { app: &app, state: &state, sid: &session_id, id: &task_id, name: &name, total, direction: "up" };
+    let (tmp, mut out) = stage_remote(&s, &remote_path).await?;
+    let result = async {
+        let input = tokio::fs::File::open(path).await.map_err(io_error)?;
+        let prefix = if resume > 0 {
+            Some(s.open(&remote_path).await.map_err(|e| SshError::new("读取续传原件失败", e))?)
+        } else {
+            None
+        };
+        job.stream(input, prefix, resume, &mut out).await?;
+        if crate::localfs::stat_path(path)? != local {
+            return Err(SshError::plain("源文件已变化"));
+        }
+        job.check().await?;
+        publish(&s, &remote_path, &tmp, remote.as_ref(), total).await?;
+        Ok(())
+    }
+    .await;
+    drop(out);
+    if result.is_err() {
+        let _ = s.remove_file(tmp).await;
+    }
+    job.finish(result).await
+}
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
 pub async fn sftp_download(
@@ -679,165 +890,72 @@ pub async fn sftp_download(
     task_id: String,
     remote_path: String,
     local_path: String,
-    overwrite: Option<bool>,
-    resume: Option<u64>,
+    overwrite: bool,
+    resume: u64,
+    expected: Option<Stat>,
 ) -> Result<(), SshError> {
-    let resume_at = resume.unwrap_or(0);
-    if resume_at == 0 && !overwrite.unwrap_or(false) && std::path::Path::new(&local_path).exists() {
-        return Err(SshError::plain("本地已经有同名文件了，没覆盖"));
-    }
-    let sftp = session_of(&state, &ssh, &session_id).await?;
+    let s = session_of(&state, &ssh, &session_id).await?;
     let name = file_name_of(&remote_path);
-
-    let total = sftp.metadata(remote_path.clone()).await.map(|m| m.size.unwrap_or(0)).unwrap_or(0);
-    let mut remote = sftp
-        .open(remote_path.clone())
-        .await
-        .map_err(|e| SshError::new("远程文件打不开", e))?;
-
-    // 续传：两头都跳到已经传完的位置，从那儿接着来
-    let mut local = if resume_at > 0 {
-        use tokio::io::AsyncSeekExt;
-        remote
-            .seek(std::io::SeekFrom::Start(resume_at))
-            .await
-            .map_err(|e| SshError::new("远程文件定位不了，续传不了", e))?;
-        tokio::fs::OpenOptions::new()
-            .append(true)
-            .open(&local_path)
-            .await
-            .map_err(|e| SshError::new("本地文件打不开，续传不了", e))?
-    } else {
-        tokio::fs::File::create(&local_path)
-            .await
-            .map_err(|e| SshError::new("本地文件写不了，检查目录权限", e))?
-    };
-
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut done: u64 = resume_at;
-    let mut marker: u64 = resume_at;
-    loop {
-        // 每块看一眼用户是不是喊停了。
-        // 本来就不存在的文件：删掉，别留个半截的冒充完整文件。
-        // 续传的：原来就在那儿，留着，下次还能接着传。
-        if is_cancelled(&state, &task_id).await {
-            drop(local);
-            if resume_at == 0 {
-                let _ = tokio::fs::remove_file(&local_path).await;
-            }
-            take_cancel(&state, &task_id).await;
-            emit_progress(&app, &session_id, &task_id, &name, done, total, "down", true);
-            return Err(SshError::plain("已取消"));
+    let path = std::path::Path::new(&local_path);
+    let remote = remote_info(&s, &remote_path).await?;
+    let local = crate::localfs::stat_path(path)?;
+    let source = remote.as_ref().map(stamp).filter(|m| !m.is_dir).ok_or_else(|| SshError::plain("未找到源文件"))?;
+    let total = source.size;
+    check_target(local.clone(), &expected, overwrite, resume, total)?;
+    let job =
+        CopyJob { app: &app, state: &state, sid: &session_id, id: &task_id, name: &name, total, direction: "down" };
+    let result = async {
+        let input = s.open(&remote_path).await.map_err(|e| SshError::new("读取远程文件失败", e))?;
+        let prefix = if resume > 0 { Some(tokio::fs::File::open(path).await.map_err(io_error)?) } else { None };
+        let tmp = tempfile::NamedTempFile::new_in(path.parent().unwrap_or_else(|| std::path::Path::new(".")))
+            .map_err(io_error)?;
+        let mut out = tokio::fs::File::from_std(tmp.reopen().map_err(io_error)?);
+        job.stream(input, prefix, resume, &mut out).await?;
+        out.sync_all().await.map_err(io_error)?;
+        drop(out);
+        if remote_info(&s, &remote_path).await?.as_ref().map(stamp) != Some(source) {
+            return Err(SshError::plain("源文件已变化"));
         }
-        let n = remote
-            .read(&mut buf)
-            .await
-            .map_err(|e| SshError::new("下载中断", e))?;
-        if n == 0 {
-            break;
+        job.check().await?;
+        check_target(crate::localfs::stat_path(path)?, &expected, overwrite, resume, total)?;
+        if local.is_some() {
+            tmp.as_file()
+                .set_permissions(std::fs::metadata(path).map_err(io_error)?.permissions())
+                .map_err(io_error)?;
+            tmp.persist(path).map_err(|e| io_error(e.error))?;
+        } else {
+            tmp.persist_noclobber(path).map_err(|e| io_error(e.error))?;
         }
-        local
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| SshError::new("写入本地失败", e))?;
-        done += n as u64;
-        if done - marker >= 256 * 1024 {
-            marker = done;
-            emit_progress(&app, &session_id, &task_id, &name, done, total, "down", false);
-        }
+        Ok(())
     }
-    local.flush().await.map_err(|e| SshError::new("落盘失败", e))?;
-    take_cancel(&state, &task_id).await;
-    emit_progress(&app, &session_id, &task_id, &name, done, total.max(done), "down", true);
-    Ok(())
+    .await;
+    job.finish(result).await
 }
 
-/// 本地 → 远程。
-/// `overwrite` 不是 true 时，目标已存在就直接报错，不覆盖。
-#[tauri::command]
-#[allow(clippy::too_many_arguments)]
-pub async fn sftp_upload(
-    app: AppHandle,
-    state: tauri::State<'_, SftpState>,
-    ssh: tauri::State<'_, SshState>,
-    session_id: String,
-    task_id: String,
-    local_path: String,
-    remote_path: String,
-    overwrite: Option<bool>,
-    resume: Option<u64>,
-) -> Result<(), SshError> {
-    let resume_at = resume.unwrap_or(0);
-    let sftp = session_of(&state, &ssh, &session_id).await?;
-    if resume_at == 0
-        && !overwrite.unwrap_or(false)
-        && sftp.try_exists(remote_path.clone()).await.unwrap_or(false)
-    {
-        return Err(SshError::plain("远程已经有同名文件了，没覆盖"));
+#[cfg(test)]
+mod transfer_tests {
+    use super::*;
+    #[test]
+    fn recheck_requires_the_same_confirmed_target() {
+        let old = Some(Stat { size: 4, mtime: 8, is_dir: false });
+        let changed = Some(Stat { size: 4, mtime: 9, is_dir: false });
+        assert!(check_target(None, &None, false, 0, 10).is_ok());
+        assert!(check_target(old.clone(), &None, false, 0, 10).is_err());
+        assert!(check_target(old.clone(), &old, false, 0, 10).is_err());
+        assert!(check_target(old.clone(), &old, false, 4, 10).is_ok());
+        assert!(check_target(old.clone(), &old, false, 4, 3).is_err());
+        assert!(check_target(changed, &old, true, 0, 10).is_err());
     }
-    let name = file_name_of(&local_path);
-
-    let total = tokio::fs::metadata(&local_path).await.map(|m| m.len()).unwrap_or(0);
-    let mut local = tokio::fs::File::open(&local_path)
-        .await
-        .map_err(|e| SshError::new("本地文件读不了", e))?;
-
-    // 续传：远端用 WRITE（不带 TRUNCATE，原有内容留着），两头跳到同一个位置
-    let mut remote = if resume_at > 0 {
-        use tokio::io::AsyncSeekExt;
-        local
-            .seek(std::io::SeekFrom::Start(resume_at))
-            .await
-            .map_err(|e| SshError::new("本地文件定位不了，续传不了", e))?;
-        let mut file = sftp
-            .open_with_flags(remote_path.clone(), russh_sftp::protocol::OpenFlags::WRITE)
-            .await
-            .map_err(|e| SshError::new("远程文件打不开，续传不了", e))?;
-        file.seek(std::io::SeekFrom::Start(resume_at))
-            .await
-            .map_err(|e| SshError::new("远程文件定位不了，续传不了", e))?;
-        file
-    } else {
-        sftp.create(remote_path.clone())
-            .await
-            .map_err(|e| SshError::new("远程建文件失败，可能没写权限", e))?
-    };
-
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut done: u64 = resume_at;
-    let mut marker: u64 = resume_at;
-    loop {
-        // 取消：本来不存在的就收掉，续传的留着好接着传
-        if is_cancelled(&state, &task_id).await {
-            remote.shutdown().await.ok();
-            drop(remote);
-            if resume_at == 0 {
-                let _ = sftp.remove_file(remote_path.clone()).await;
-            }
-            take_cancel(&state, &task_id).await;
-            emit_progress(&app, &session_id, &task_id, &name, done, total, "up", true);
-            return Err(SshError::plain("已取消"));
-        }
-        let n = local
-            .read(&mut buf)
-            .await
-            .map_err(|e| SshError::new("读本地文件出错", e))?;
-        if n == 0 {
-            break;
-        }
-        remote
-            .write_all(&buf[..n])
-            .await
-            .map_err(|e| SshError::new("上传中断", e))?;
-        done += n as u64;
-        if done - marker >= 256 * 1024 {
-            marker = done;
-            emit_progress(&app, &session_id, &task_id, &name, done, total, "up", false);
-        }
+    #[tokio::test]
+    async fn mismatched_prefix_stops_before_replacement() {
+        let (mut buf, mut other) = ([0; 4], [0; 4]);
+        assert!(verify_prefix(&mut &b"abcd123"[..], &mut &b"abcd"[..], 4, &mut buf, &mut other).await.is_ok());
+        assert!(verify_prefix(&mut &b"abcd123"[..], &mut &b"abXd"[..], 4, &mut buf, &mut other).await.is_err());
     }
-    remote.flush().await.map_err(|e| SshError::new("上传收尾失败", e))?;
-    remote.shutdown().await.ok();
-    take_cancel(&state, &task_id).await;
-    emit_progress(&app, &session_id, &task_id, &name, done, total.max(done), "up", true);
-    Ok(())
+    #[test]
+    fn unique_siblings_stay_on_the_destination_filesystem() {
+        let a = sibling("/data/app.conf", "part");
+        assert!(a.starts_with("/data/.azterm-"));
+        assert_ne!(a, sibling("/data/app.conf", "part"));
+    }
 }

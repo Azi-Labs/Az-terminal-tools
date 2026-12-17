@@ -1,9 +1,23 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { LibraryView, titles } from "./views/HomeView";
+import { Logo } from "./components/Logo";
+import { IconChevronRight, IconHome, IconFiles, IconGauge, IconSun, IconMoon, IconSync } from "./components/icons";
+import { busy, pending, useJobs } from "./jobs";
+import { identity, storageError } from "./store";
+import type { Library } from "./types";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type { UnlistenFn } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  IconChevronDown, IconChevronRight, IconCommand, IconDatabase, IconNote, IconPlus, IconServer, IconSettings, IconArrowLeft, IconX, IconTerminal,
+  IconChevronDown,
+  IconCommand,
+  IconDatabase,
+  IconNote,
+  IconPlus,
+  IconServer,
+  IconSettings,
+  IconX,
+  IconTerminal,
 } from "./components/icons";
 import { ConnectionList, type ConnStatus } from "./components/ConnectionList";
 import { SnippetPanel } from "./components/SnippetPanel";
@@ -11,12 +25,8 @@ import { NotePanel } from "./components/NotePanel";
 import { TabBar, type TabItem } from "./components/TabBar";
 import { CommandPalette, type Command } from "./components/CommandPalette";
 import { Dialog, type DialogSpec } from "./components/Dialog";
-import { Settings } from "./views/Settings";
 import { ConnectionPage } from "./views/ConnectionPage";
-import { SessionView } from "./views/SessionView";
 import { NoteView } from "./views/NoteView";
-import { FileEditor } from "./views/FileEditor";
-import { LogView } from "./views/LogView";
 import { applyMode, initMode, resolveMode, setMode as persistMode, watchSystem, type ThemeMode } from "./theme";
 import {
   deleteConnection,
@@ -42,8 +52,6 @@ import {
 } from "./store";
 import { applyHotkey } from "./hotkey";
 import { matchShortcut, PAGE_SHORTCUTS, SHORTCUTS } from "./shortcuts";
-import { LocalView } from "./views/LocalView";
-import { DbView } from "./views/DbView";
 import { DbPage } from "./views/DbPage";
 import { DbList } from "./components/DbList";
 import { HomeView } from "./views/HomeView";
@@ -51,6 +59,13 @@ import type { MenuEntry } from "./components/ContextMenu";
 import { dropSecret } from "./secrets";
 import { checkRelease, type Release } from "./update";
 import type { Connection, DbConn, Note, SessionMode, Snippet, Tab, Wake } from "./types";
+
+const SessionView = lazy(() => import("./views/SessionView").then((m) => ({ default: m.SessionView })));
+const LocalView = lazy(() => import("./views/LocalView").then((m) => ({ default: m.LocalView })));
+const DbView = lazy(() => import("./views/DbView").then((m) => ({ default: m.DbView })));
+const Settings = lazy(() => import("./views/Settings").then((m) => ({ default: m.Settings })));
+const FileEditor = lazy(() => import("./views/FileEditor").then((m) => ({ default: m.FileEditor })));
+const LogView = lazy(() => import("./views/LogView").then((m) => ({ default: m.LogView })));
 
 type Drawer = "conns" | "snippets" | "notes";
 
@@ -77,6 +92,14 @@ function App() {
    * 拆的是工作区不是终端 —— 一个标签里再切一个同一条会话的终端没有意义，
    * 人要的是「左边跑着日志，右边敲命令」，那是两个标签的事。
    */
+  const [zen, setZen] = useState(false);
+  useEffect(() => {
+    const quit = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setZen(false);
+    };
+    window.addEventListener("keydown", quit);
+    return () => window.removeEventListener("keydown", quit);
+  }, []);
   const [splitTab, setSplitTab] = useState<string | null>(null);
   /**
    * 分屏时有焦点的那块摆在前面（左 / 上）还是后面。
@@ -99,6 +122,7 @@ function App() {
   const [tabs, setTabs] = useState<Tab[]>([]);
   const [activeTab, setActiveTab] = useState<string | null>(null);
   /** tabId -> 活着的 SSH 会话 id（没连上就是 null） */
+  useEffect(() => setZen(false), [activeTab]);
   const [sessions, setSessions] = useState<Record<string, string | null>>({});
   /** tabId -> 会话标签停在哪一页，下次开应用照着摆回来 */
   const [tabModes, setTabModes] = useState<Record<string, SessionMode>>({});
@@ -113,6 +137,16 @@ function App() {
   const [localCwd, setLocalCwd] = useState<Record<string, string>>({});
   /** 本地终端标签里活着的 pty id；shell 退了就是 null */
   const [localPtys, setLocalPtys] = useState<Record<string, string | null>>({});
+  const localRef = useRef(localPtys);
+  localRef.current = localPtys;
+  const [issue, showIssue] = useState("");
+  const jobs = useJobs();
+  const [jobsOpen, showJobs] = useState(false);
+  useEffect(() => {
+    const warn = (e: Event) => showIssue((e as CustomEvent<string>).detail);
+    window.addEventListener("azterm:error", warn);
+    return () => window.removeEventListener("azterm:error", warn);
+  }, []);
   const [dbs, setDbs] = useState<DbConn[]>([]);
 
   const [dialog, setDialog] = useState<DialogSpec | null>(null);
@@ -183,25 +217,40 @@ function App() {
   // 注册失败（组合被别的软件占了）不能装作成功，得把话说回去。
   useEffect(() => {
     let dead = false;
-    applyHotkey(settings.hotkey).then((why) => { if (!dead) setHotkeyErr(why); });
-    return () => { dead = true; };
+    applyHotkey(settings.hotkey).then((why) => {
+      if (!dead) setHotkeyErr(why);
+    });
+    return () => {
+      dead = true;
+    };
   }, [settings.hotkey]);
 
   useEffect(() => {
-    if (!settings.updateNotice) { setFresh(null); return; }
+    if (!settings.updateNotice) {
+      setFresh(null);
+      return;
+    }
     // 关掉提示后已经发出去的那次请求回来了也别再弹
     let cancelled = false;
     const timer = setTimeout(() => {
-      void checkRelease(version).then((got) => { if (!cancelled) setFresh(got); });
+      void checkRelease(version).then((got) => {
+        if (!cancelled) setFresh(got);
+      });
     }, 4000);
-    return () => { cancelled = true; clearTimeout(timer); };
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
   }, [settings.updateNotice, version]);
 
   // 标签变了就记一笔，下次开应用照着摆回来
   const restoring = useRef(true);
   useEffect(() => {
     // 首屏那次是「恢复」本身，别拿空列表把记录冲了
-    if (restoring.current) { restoring.current = false; return; }
+    if (restoring.current) {
+      restoring.current = false;
+      return;
+    }
     saveOpenTabs(
       tabs.flatMap<SavedTab>((tab) => {
         if (tab.kind === "session") return [{ kind: "session", connId: tab.connId, mode: tabModes[tab.id] }];
@@ -223,7 +272,13 @@ function App() {
     win
       .onCloseRequested((event) => {
         const unsaved = Object.values(dirtyRef.current).filter(Boolean).length;
-        const live = Object.values(sessionsRef.current).filter(Boolean).length;
+        if (busy()) {
+          event.preventDefault();
+          showJobs(true);
+          showIssue("文件正在传输，请等待完成或取消后退出");
+          return;
+        }
+        const live = [...Object.values(sessionsRef.current), ...Object.values(localRef.current)].filter(Boolean).length;
         // 没什么可丢的就别拦，正常关
         if (unsaved === 0 && live === 0) return;
         event.preventDefault();
@@ -233,14 +288,20 @@ function App() {
           message: `还有 ${parts.join(" · ")}。关了改动就没了，会话也会断。`,
           confirmText: "关掉",
           danger: true,
-          onConfirm: () => void win.destroy(),
+          onConfirm: () => {
+            if (busy()) showJobs(true);
+            else void win.destroy();
+          },
         });
       })
       .then((fn) => {
         if (dead) fn();
         else un = fn;
       });
-    return () => { dead = true; un?.(); };
+    return () => {
+      dead = true;
+      un?.();
+    };
   }, []);
 
   // 屏蔽 webview 自带的右键菜单（重新加载 / 查看源代码），一律用我们自己的
@@ -375,7 +436,11 @@ function App() {
     setMainFirst(true);
   };
 
-  const endSplit = () => { setSplitTab(null); splitRef.current = null; setMainFirst(true); };
+  const endSplit = () => {
+    setSplitTab(null);
+    splitRef.current = null;
+    setMainFirst(true);
+  };
 
   /** 拖那条分隔线 */
   const dragSplit = (e: React.MouseEvent) => {
@@ -384,9 +449,7 @@ function App() {
     e.preventDefault();
     const box = stack.getBoundingClientRect();
     const move = (ev: MouseEvent) => {
-      const raw = splitDir === "row"
-        ? (ev.clientX - box.left) / box.width
-        : (ev.clientY - box.top) / box.height;
+      const raw = splitDir === "row" ? (ev.clientX - box.left) / box.width : (ev.clientY - box.top) / box.height;
       // 卡在 20%~80%：再窄下去那一半就只剩边框了，还不如不分
       setSplitRatio(Math.min(0.8, Math.max(0.2, raw)));
     };
@@ -417,10 +480,7 @@ function App() {
   splitRef.current = splitTab;
 
   /** 同步组里此刻真连着的标签 */
-  const syncLive = useMemo(
-    () => Object.keys(syncTabs).filter((id) => sessions[id]),
-    [syncTabs, sessions],
-  );
+  const syncLive = useMemo(() => Object.keys(syncTabs).filter((id) => sessions[id]), [syncTabs, sessions]);
 
   const toggleSync = useCallback((tabId: string) => {
     setSyncTabs((old) => {
@@ -499,37 +559,68 @@ function App() {
     setSessions(nextSessions);
     setDirtyTabs(nextDirty);
     setActiveTab((current) =>
-      rest.some((tab) => tab.id === current) ? current : rest[Math.min(index, rest.length - 1)]?.id ?? null,
+      rest.some((tab) => tab.id === current) ? current : (rest[Math.min(index, rest.length - 1)]?.id ?? null),
     );
   }, []);
 
   /** 关一批标签：没存的改动一次问清楚，别一个标签弹一个框（弹了也只看得见最后一个） */
-  const closeTabs = useCallback((ids: string[]) => {
-    const gone = doomedBy(ids);
-    const unsaved = gone.filter((one) => dirtyRef.current[one]);
-    const go = () => ids.forEach(dropTab);
-    if (unsaved.length === 0) { go(); return; }
+  const closeTabs = useCallback(
+    (ids: string[]) => {
+      const gone = doomedBy(ids);
+      if (gone.some((id) => busy(id))) {
+        showJobs(true);
+        showIssue("请先等待传输完成或取消任务");
+        return;
+      }
+      const unsaved = gone.filter((one) => dirtyRef.current[one]);
+      const go = () => {
+        if (gone.some((id) => busy(id))) {
+          showJobs(true);
+          return;
+        }
+        ids.forEach(dropTab);
+      };
+      const terminals = gone.filter((id) => localRef.current[id]).length;
+      if (unsaved.length === 0) {
+        if (terminals) {
+          setDialog({
+            title: "关闭本地终端？",
+            message: "将结束 " + terminals + " 个本地终端及其中的进程。",
+            confirmText: "关闭",
+            danger: true,
+            onConfirm: go,
+          });
+          return;
+        }
+        go();
+        return;
+      }
 
-    const first = tabsRef.current.find((tab) => tab.id === unsaved[0]);
-    setDialog({
-      title:
-        unsaved.length > 1
-          ? `还有 ${unsaved.length} 个标签没保存`
-          : first?.kind === "file"
-            ? `「${first.name}」还没保存`
-            : "这一页还没保存",
-      message: "关了改动就没了，确定？",
-      confirmText: "关掉不存",
-      danger: true,
-      onConfirm: go,
-    });
-  }, [dropTab]);
+      const first = tabsRef.current.find((tab) => tab.id === unsaved[0]);
+      setDialog({
+        title:
+          unsaved.length > 1
+            ? `还有 ${unsaved.length} 个标签没保存`
+            : first?.kind === "file"
+              ? `「${first.name}」还没保存`
+              : "这一页还没保存",
+        message: "关了改动就没了，确定？",
+        confirmText: "关掉不存",
+        danger: true,
+        onConfirm: go,
+      });
+    },
+    [dropTab],
+  );
 
   const closeTab = useCallback((id: string) => closeTabs([id]), [closeTabs]);
 
-  const closeTabsOf = useCallback((match: (tab: Tab) => boolean) => {
-    tabsRef.current.filter(match).forEach((tab) => dropTab(tab.id));
-  }, [dropTab]);
+  const closeTabsOf = useCallback(
+    (match: (tab: Tab) => boolean) => {
+      tabsRef.current.filter(match).forEach((tab) => dropTab(tab.id));
+    },
+    [dropTab],
+  );
 
   const markDirty = useCallback((tabId: string, dirty: boolean) => {
     setDirtyTabs((map) => (map[tabId] === dirty ? map : { ...map, [tabId]: dirty }));
@@ -547,44 +638,61 @@ function App() {
       });
       return;
     }
-    // 连上了就记一笔，侧栏按最近使用排序
-    setTabs((list) => {
-      const tab = list.find((one) => one.id === tabId);
+    // 更新最近使用时间失败不能把已连接会话变成错误或在渲染阶段抛异常。
+    const tab = tabsRef.current.find((t) => t.id === tabId);
+    try {
       if (tab?.kind === "session") {
-        setConnections((conns) => {
-          const conn = conns.find((one) => one.id === tab.connId);
-          return conn ? saveConnection({ ...conn, lastUsedAt: Date.now() }) : conns;
-        });
+        const conn = loadConnections().find((c) => c.id === tab.connId);
+        if (conn) setConnections(saveConnection({ ...conn, lastUsedAt: Date.now() }));
       }
-      return list;
-    });
+      if (tab?.kind === "db") {
+        const db = loadDbs().find((d) => d.id === tab.dbId);
+        if (db) setDbs(saveDb({ ...db, lastUsedAt: Date.now() }));
+      }
+    } catch {
+      /* storageError 已提示 */
+    }
   }, []);
 
   // —— 连接 ——
   const tabsOfConn = (connId: string) => tabs.filter((tab) => tab.kind === "session" && tab.connId === connId);
 
-  const statusOf = useCallback((connId: string): ConnStatus => {
-    const list = tabs.filter((tab) => tab.kind === "session" && tab.connId === connId);
-    if (list.some((tab) => sessions[tab.id])) return "live";
-    return list.length > 0 ? "down" : "idle";
-  }, [tabs, sessions]);
+  const statusOf = useCallback(
+    (connId: string): ConnStatus => {
+      const list = tabs.filter((tab) => tab.kind === "session" && tab.connId === connId);
+      if (list.some((tab) => sessions[tab.id])) return "live";
+      return list.length > 0 ? "down" : "idle";
+    },
+    [tabs, sessions],
+  );
 
   // —— 数据库连接 ——
-  const dbStatusOf = useCallback((dbId: string): ConnStatus => {
-    const list = tabs.filter((tab) => tab.kind === "db" && tab.dbId === dbId);
-    if (list.some((tab) => sessions[tab.id])) return "live";
-    return list.length > 0 ? "down" : "idle";
-  }, [tabs, sessions]);
+  const dbStatusOf = useCallback(
+    (dbId: string): ConnStatus => {
+      const list = tabs.filter((tab) => tab.kind === "db" && tab.dbId === dbId);
+      if (list.some((tab) => sessions[tab.id])) return "live";
+      return list.length > 0 ? "down" : "idle";
+    },
+    [tabs, sessions],
+  );
 
   /** 开这条库的标签：已经开着就切过去；没开就开一个，记过密码的话会自己连 */
+  const [dbRequests, requestDb] = useState<Record<string, { mode: "config" | "console" }>>({});
   const openDb = (db: DbConn, mode: "console" | "config" = "console") => {
     const existing = tabs.find((tab) => tab.kind === "db" && tab.dbId === db.id);
-    if (existing) { focusTab(existing.id); return; }
+    if (existing) {
+      requestDb((o) => ({ ...o, [existing.id]: { mode } }));
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "db", dbId: db.id, initialMode: mode, autoConnect: mode === "console" });
   };
   const newDb = () => {
     const existing = tabs.find((tab) => tab.kind === "dbconn");
-    if (existing) { focusTab(existing.id); return; }
+    if (existing) {
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "dbconn", dbId: null });
   };
   const saveDbConn = (db: DbConn) => setDbs(saveDb(db));
@@ -594,11 +702,17 @@ function App() {
     markDirty(tabId, false);
     setTabs((list) =>
       list.map((tab) =>
-        tab.id === tabId ? { id: tab.id, kind: "db", dbId: db.id, initialMode: connect ? "console" : "config", autoConnect: connect } : tab,
+        tab.id === tabId
+          ? { id: tab.id, kind: "db", dbId: db.id, initialMode: connect ? "console" : "config", autoConnect: connect }
+          : tab,
       ),
     );
   };
   const handleDeleteDb = (db: DbConn) => {
+    if (tabs.some((t) => t.kind === "db" && t.dbId === db.id && dirtyTabs[t.id])) {
+      showIssue("此连接仍有未保存的配置、SQL 草稿或正在执行的查询，请先处理。");
+      return;
+    }
     setDialog({
       title: `删除数据库连接「${db.name}」`,
       message: "只删本机这条记录，库里的数据不动。钥匙串里记的密码也一起忘掉。",
@@ -606,30 +720,15 @@ function App() {
       danger: true,
       onConfirm: () => {
         dropSecret(db.id);
-        invoke("creds_forget", { connId: db.id }).catch(() => {});
         setDbs(deleteDb(db.id));
+        void invoke("creds_forget", { connId: db.credentialKey ?? db.id }).catch(() => showIssue("已删除连接，但系统钥匙串清理失败"));
         closeTabsOf((tab) => tab.kind === "db" && tab.dbId === db.id);
       },
     });
   };
 
-  // —— 侧栏收缩 ——
-  // 收成一条图标栏后，点哪个图标就把那个抽屉当浮层弹在旁边；打开 / 切换标签、点外面、Esc 都收起。
-  /** 收缩状态下弹出来的是哪个抽屉；null = 没弹 */
-  const [peek, setPeek] = useState<Drawer | null>(null);
   const collapsed = settings.sideCollapsed;
-  const toggleSide = () => {
-    setPeek(null);
-    changeSettings({ sideCollapsed: !settings.sideCollapsed });
-  };
-  useEffect(() => {
-    if (!peek) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setPeek(null); };
-    window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
-  }, [peek]);
-  // 浮层里点了连接 / 备忘 / 指令，标签一动就收起来，别挡着刚打开的东西
-  useEffect(() => { setPeek(null); }, [activeTab, wakes, tabs.length]);
+  const toggleSide = () => changeSettings({ sideCollapsed: !collapsed });
 
   const DRAWERS: { id: Drawer; label: string; title: string; icon: React.ReactNode }[] = [
     { id: "conns", label: "连接", title: "服务器和数据库", icon: <IconServer size={14} /> },
@@ -641,7 +740,8 @@ function App() {
   const drawerAction = (which: Drawer) =>
     which === "conns" ? (
       <button className="new-conn" type="button" onClick={openNewConn} title="加一台服务器">
-        <IconPlus size={15} />新建连接
+        <IconPlus size={15} />
+        新建连接
       </button>
     ) : which === "snippets" ? (
       <button
@@ -650,11 +750,13 @@ function App() {
         title="自己写一条"
         onClick={() => window.dispatchEvent(new CustomEvent("az-term:new-snippet"))}
       >
-        <IconPlus size={15} />存条指令
+        <IconPlus size={15} />
+        存条指令
       </button>
     ) : (
       <button className="new-conn" type="button" onClick={newNote} title="记一条">
-        <IconPlus size={15} />新备忘
+        <IconPlus size={15} />
+        新备忘
       </button>
     );
 
@@ -662,12 +764,7 @@ function App() {
   const drawerBody = (which: Drawer) =>
     which === "conns" ? (
       <div className="drawer">
-        <button
-          className="kind-head act"
-          type="button"
-          onClick={() => openLocal()}
-          title={`在本机开一个终端 · ${SHORTCUTS.newLocal}`}
-        >
+        <button className="kind-head act" type="button" onClick={() => openLocal()} title={`在本机开一个终端 · ${SHORTCUTS.newLocal}`}>
           <IconTerminal size={13} /> 本机终端
           <span className="kind-count">{tabs.filter((tab) => tab.kind === "local").length || "开"}</span>
         </button>
@@ -683,8 +780,8 @@ function App() {
           <span className="kind-count">{connections.length}</span>
         </button>
 
-        {!settings.foldServers && (
-          connections.length === 0 ? (
+        {!settings.foldServers &&
+          (connections.length === 0 ? (
             <p className="sidebar-empty">还没有连接。第一台服务器，从这里开始。</p>
           ) : (
             <ConnectionList
@@ -699,8 +796,7 @@ function App() {
               onDelete={handleDeleteConn}
               onTogglePin={togglePin}
             />
-          )
-        )}
+          ))}
 
         <div className="kind-row">
           <button
@@ -717,13 +813,18 @@ function App() {
             <IconPlus size={13} />
           </button>
         </div>
-        {!settings.foldDb && (
-          dbs.length === 0 ? (
+        {!settings.foldDb &&
+          (dbs.length === 0 ? (
             <p className="sidebar-empty">MySQL · PostgreSQL · Redis。点右边的加号加一条。</p>
           ) : (
-            <DbList dbs={dbs} statusOf={dbStatusOf} onOpen={(db) => openDb(db)} onEdit={(db) => openDb(db, "config")} onDelete={handleDeleteDb} />
-          )
-        )}
+            <DbList
+              dbs={dbs}
+              statusOf={dbStatusOf}
+              onOpen={(db) => openDb(db)}
+              onEdit={(db) => openDb(db, "config")}
+              onDelete={handleDeleteDb}
+            />
+          ))}
       </div>
     ) : which === "snippets" ? (
       <SnippetPanel
@@ -735,12 +836,7 @@ function App() {
         onSend={sendCommand}
       />
     ) : (
-      <NotePanel
-        notes={notes}
-        openNoteIds={openNoteIds}
-        onOpen={openNote}
-        onDelete={handleDeleteNote}
-      />
+      <NotePanel notes={notes} openNoteIds={openNoteIds} onOpen={openNote} onDelete={handleDeleteNote} />
     );
 
   /** 终端右键菜单里应用级的那几条：跟快捷键一一对应，菜单上写着键位，不用背 */
@@ -760,21 +856,30 @@ function App() {
   /** 单击：开这台服务器的标签、停在连接卡上，不碰网络 */
   const openConnConfig = (conn: Connection) => {
     const existing = tabsOfConn(conn.id);
-    if (existing.length > 0) { focusTab(existing[existing.length - 1].id); return; }
+    if (existing.length > 0) {
+      focusTab(existing[existing.length - 1].id);
+      return;
+    }
     openTab({ id: newId(), kind: "session", connId: conn.id, initialMode: "term", autoConnect: false });
   };
 
   /** 配置：进这台的配置页，同样不碰网络 */
   const openConnEdit = (conn: Connection) => {
     const existing = tabsOfConn(conn.id);
-    if (existing.length > 0) { wake(existing[existing.length - 1].id, "config", false); return; }
+    if (existing.length > 0) {
+      wake(existing[existing.length - 1].id, "config", false);
+      return;
+    }
     openTab({ id: newId(), kind: "session", connId: conn.id, initialMode: "config", autoConnect: false });
   };
 
   /** 双击：这台已经开着就切过去顺手连上，别闷声再开一个 */
   const openConn = (conn: Connection) => {
     const existing = tabsOfConn(conn.id);
-    if (existing.length > 0) { wake(existing[existing.length - 1].id, "term", true); return; }
+    if (existing.length > 0) {
+      wake(existing[existing.length - 1].id, "term", true);
+      return;
+    }
     openTab({ id: newId(), kind: "session", connId: conn.id, initialMode: "term", autoConnect: true });
   };
 
@@ -788,7 +893,10 @@ function App() {
   /** 直接开文件面板：连上就落在 SFTP 那页，不用先经过终端 */
   const openConnFiles = (conn: Connection) => {
     const existing = tabsOfConn(conn.id);
-    if (existing.length > 0) { wake(existing[existing.length - 1].id, "files", true); return; }
+    if (existing.length > 0) {
+      wake(existing[existing.length - 1].id, "files", true);
+      return;
+    }
     openTab({ id: newId(), kind: "session", connId: conn.id, initialMode: "files", autoConnect: true });
   };
 
@@ -797,12 +905,36 @@ function App() {
   const openLocal = (cwd?: string) => openTab({ id: newId(), kind: "local", cwd });
 
   const openNewConn = () => {
-    const existing = tabs.find((tab) => tab.kind === "conn");
-    if (existing) { focusTab(existing.id); return; }
+    const existing = tabs.find((tab) => tab.kind === "conn" && !tab.template);
+    if (existing) {
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "conn", connId: null });
   };
 
-  const saveConn = (conn: Connection) => setConnections(saveConnection(conn));
+  const saveConn = (conn: Connection) => {
+    const old = connections.find((c) => c.id === conn.id);
+    if (old && identity(old) !== identity(conn)) {
+      if (
+        connections.some((c) => c.jumpId === conn.id && tabsOfConn(c.id).length) ||
+        dbs.some((d) => d.sshId === conn.id && tabs.some((t) => t.kind === "db" && t.dbId === d.id))
+      )
+        throw storageError("请先关闭使用此主机的跳板和数据库标签");
+      if (tabsOfConn(conn.id).length > 1) throw storageError("请先关闭同主机的其他标签，避免切换它们的目标");
+      if (
+        tabsOfConn(conn.id).some(
+          (t) =>
+            sessions[t.id] ||
+            busy(t.id) ||
+            tabs.some((child) => (child.kind === "file" || child.kind === "log") && child.sourceTabId === t.id),
+        )
+      ) {
+        throw storageError("请先断开该主机并关闭关联文件和日志，再修改连接目标。");
+      }
+    }
+    setConnections(saveConnection(conn));
+  };
 
   /** 新建页存下来：这个标签就地变成那台服务器的会话标签 */
   const createConnFromTab = (tabId: string, conn: Connection, connect = false) => {
@@ -829,13 +961,18 @@ function App() {
   const handleDeleteConn = (conn: Connection) => {
     // 有连接拿它当跳板机的话，得先说清楚 —— 删完那几条就成直连了
     const riders = connections.filter((one) => one.jumpId === conn.id);
+    if (riders.length || dbs.some((d) => d.sshId === conn.id)) {
+      showIssue("此主机仍被跳板连接或数据库隧道使用，请先在对应连接中更换主机。");
+      return;
+    }
     // 这条连接的会话标签、挂在它底下的编辑器标签会一起关掉，没保存的得先说
     const doomed = doomedBy(tabsRef.current.filter((tab) => tab.kind === "session" && tab.connId === conn.id).map((tab) => tab.id));
     const unsaved = doomed.filter((id) => dirtyRef.current[id]).length;
-    const lines = ["只删本机这条记录，服务器上什么都不动。"];
-    if (riders.length) {
-      lines.push(`注意：${riders.map((one) => one.name).join("、")} 拿它当跳板机，删了会改成直连 —— 要还想走跳板，回那几条里重新指一台。`);
+    if (doomed.some((id) => busy(id))) {
+      showIssue("请先结束此连接的传输");
+      return;
     }
+    const lines = ["只删本机这条记录，服务器上什么都不动。"];
     if (unsaved > 0) lines.push(`还有 ${unsaved} 个相关标签没保存（编辑器或配置页），删了改动就没了。`);
     setDialog({
       title: `删除连接「${conn.name}」`,
@@ -843,13 +980,17 @@ function App() {
       confirmText: "删",
       danger: true,
       onConfirm: () => {
+        if (doomed.some((id) => busy(id))) {
+          showJobs(true);
+          return;
+        }
         dropSecret(conn.id);
         // 收藏目录和「上次待的目录」跟着这条连接走，一起清掉
         forgetScope(conn.id);
-        let list = deleteConnection(conn.id);
-        // 悬空的跳板机引用最危险：本该过堡垒机的连接会闷声直连，这儿明确抹掉
-        for (const one of riders) list = saveConnection({ ...one, jumpId: undefined });
-        setConnections(list);
+        setConnections(deleteConnection(conn.id));
+        void invoke("creds_forget", { connId: conn.credentialKey ?? conn.id }).catch(() =>
+          showIssue("已删除连接，但系统钥匙串清理失败"),
+        );
         closeTabsOf((tab) => tab.kind === "session" && tab.connId === conn.id);
       },
     });
@@ -857,14 +998,20 @@ function App() {
 
   const openSettings = () => {
     const existing = tabs.find((tab) => tab.kind === "settings");
-    if (existing) { focusTab(existing.id); return; }
+    if (existing) {
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "settings" });
   };
 
   /** 开始页：只留一个，已经开着就切过去 */
   const openHome = () => {
     const existing = tabsRef.current.find((tab) => tab.kind === "home");
-    if (existing) { focusTab(existing.id); return; }
+    if (existing) {
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "home" });
   };
 
@@ -875,17 +1022,16 @@ function App() {
     if (!activeTab) return null;
     const tab = tabs.find((one) => one.id === activeTab);
     if (!tab) return null;
-    // 只认 SSH 会话：数据库标签也往 sessions 里登记（关窗提示要数它），但它的 id 不能拿去 ssh_write
-    if (tab.kind === "session") return sessions[tab.id] ?? null;
-    if (tab.kind === "file" || tab.kind === "log") return sessions[tab.sourceTabId] ?? null;
-    return null;
-  }, [activeTab, sessions, tabs]);
+    const source = tab.kind === "file" || tab.kind === "log" ? tabs.find((t) => t.id === tab.sourceTabId) : tab;
+    if (source?.kind !== "session" || connections.find((c) => c.id === source.connId)?.protocol !== "ssh") return null;
+    return sessions[source.id] ?? null;
+  }, [activeTab, sessions, tabs, connections]);
 
   /** 当前标签是本地终端且 shell 活着的话，它的 pty id */
   const activeLocal = useMemo(() => {
     if (!activeTab) return null;
     const tab = tabs.find((one) => one.id === activeTab);
-    return tab?.kind === "local" ? localPtys[activeTab] ?? null : null;
+    return tab?.kind === "local" ? (localPtys[activeTab] ?? null) : null;
   }, [activeTab, tabs, localPtys]);
 
   /** 指令库 / 命令面板往当前终端里塞命令：SSH 会话和本地终端都认 */
@@ -919,7 +1065,10 @@ function App() {
   // —— 备忘录 ——
   const openNote = (note: Note) => {
     const existing = tabs.find((tab) => tab.kind === "note" && tab.noteId === note.id);
-    if (existing) { focusTab(existing.id); return; }
+    if (existing) {
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "note", noteId: note.id });
   };
 
@@ -946,14 +1095,20 @@ function App() {
     const existing = tabs.find(
       (tab) => tab.kind === "file" && tab.path === path && tab.side === side && tab.sourceTabId === sourceTabId,
     );
-    if (existing) { focusTab(existing.id); return; }
+    if (existing) {
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "file", side, path, name: path.split(/[\\/]/).pop() || path, sourceTabId });
   };
 
   /** 文件面板点「日志查看器」→ 开一个只读的大文件视图；同一个文件只开一个 */
   const openLog = (sourceTabId: string, path: string) => {
     const existing = tabs.find((tab) => tab.kind === "log" && tab.path === path && tab.sourceTabId === sourceTabId);
-    if (existing) { focusTab(existing.id); return; }
+    if (existing) {
+      focusTab(existing.id);
+      return;
+    }
     openTab({ id: newId(), kind: "log", path, name: path.split("/").pop() || path, sourceTabId });
   };
 
@@ -968,63 +1123,83 @@ function App() {
     }
 
     return tabs.map((tab) => {
-        if (tab.kind === "session") {
-          const conn = connections.find((one) => one.id === tab.connId);
-          const nth = (seen.get(tab.connId) ?? 0) + 1;
-          seen.set(tab.connId, nth);
-          const name = conn?.name ?? "连接已删";
-          return {
-            id: tab.id,
-            kind: "session" as const,
-            label: (total.get(tab.connId) ?? 1) > 1 ? `${name} #${nth}` : name,
-            color: conn?.color,
-            status: sessions[tab.id] ? ("live" as const) : ("down" as const),
-            dirty: !!dirtyTabs[tab.id],
-          };
-        }
-        if (tab.kind === "local") {
-          const nth = (seen.get("local") ?? 0) + 1;
-          seen.set("local", nth);
-          return { id: tab.id, kind: "local" as const, label: (total.get("local") ?? 1) > 1 ? `本地终端 #${nth}` : "本地终端" };
-        }
-        if (tab.kind === "db") {
-          const db = dbs.find((one) => one.id === tab.dbId);
-          return {
-            id: tab.id,
-            kind: "db" as const,
-            label: db?.name ?? "连接已删",
-            color: db?.color,
-            status: sessions[tab.id] ? ("live" as const) : ("down" as const),
-            dirty: !!dirtyTabs[tab.id],
-          };
-        }
-        if (tab.kind === "dbconn") return { id: tab.id, kind: "dbconn" as const, label: "新建数据库", dirty: !!dirtyTabs[tab.id] };
-        if (tab.kind === "conn") return { id: tab.id, kind: "conn" as const, label: "新建连接", dirty: !!dirtyTabs[tab.id] };
-        if (tab.kind === "settings") return { id: tab.id, kind: "settings" as const, label: "设置" };
-        if (tab.kind === "home") return { id: tab.id, kind: "home" as const, label: "开始" };
-        if (tab.kind === "file") return { id: tab.id, kind: "file" as const, label: tab.name, dirty: !!dirtyTabs[tab.id] };
-        if (tab.kind === "log") return { id: tab.id, kind: "log" as const, label: tab.name };
-        const note = notes.find((one) => one.id === tab.noteId);
-        return { id: tab.id, kind: "note" as const, label: note?.title || "无题" };
+      if (tab.kind === "session") {
+        const conn = connections.find((one) => one.id === tab.connId);
+        const nth = (seen.get(tab.connId) ?? 0) + 1;
+        seen.set(tab.connId, nth);
+        const name = conn?.name ?? "连接已删";
+        return {
+          id: tab.id,
+          kind: "session" as const,
+          label: (total.get(tab.connId) ?? 1) > 1 ? `${name} #${nth}` : name,
+          color: conn?.color,
+          status: sessions[tab.id] ? ("live" as const) : ("down" as const),
+          dirty: !!dirtyTabs[tab.id],
+        };
+      }
+      if (tab.kind === "local") {
+        const nth = (seen.get("local") ?? 0) + 1;
+        seen.set("local", nth);
+        return { id: tab.id, kind: "local" as const, label: (total.get("local") ?? 1) > 1 ? `本地终端 #${nth}` : "本地终端" };
+      }
+      if (tab.kind === "db") {
+        const db = dbs.find((one) => one.id === tab.dbId);
+        return {
+          id: tab.id,
+          kind: "db" as const,
+          label: db?.name ?? "连接已删",
+          color: db?.color,
+          status: sessions[tab.id] ? ("live" as const) : ("down" as const),
+          dirty: !!dirtyTabs[tab.id],
+        };
+      }
+      if (tab.kind === "dbconn") return { id: tab.id, kind: "dbconn" as const, label: "新建数据库", dirty: !!dirtyTabs[tab.id] };
+      if (tab.kind === "conn")
+        return { id: tab.id, kind: "conn" as const, label: tab.template ? "复制连接" : "新建连接", dirty: !!dirtyTabs[tab.id] };
+      if (tab.kind === "settings") return { id: tab.id, kind: "settings" as const, label: "设置" };
+      if (tab.kind === "library") return { id: tab.id, kind: "home" as const, label: titles[tab.page] };
+      if (tab.kind === "home") return { id: tab.id, kind: "home" as const, label: "开始" };
+      if (tab.kind === "file") return { id: tab.id, kind: "file" as const, label: tab.name, dirty: !!dirtyTabs[tab.id] };
+      if (tab.kind === "log") return { id: tab.id, kind: "log" as const, label: tab.name };
+      const note = notes.find((one) => one.id === tab.noteId);
+      return { id: tab.id, kind: "note" as const, label: note?.title || "无题", dirty: !!dirtyTabs[tab.id] };
     });
   }, [tabs, connections, notes, dirtyTabs, sessions, dbs]);
 
-  /** 开始页的那堆入口，空工作区和开始页标签共用 */
+  const browse = (page: Library) => {
+    const existing = tabs.find((t) => t.kind === "library" && t.page === page);
+    if (existing) focusTab(existing.id);
+    else openTab({ id: newId(), kind: "library", page });
+  };
+  const online = [...new Set(tabs.flatMap((t) => (t.kind === "session" && sessions[t.id] ? [t.connId] : [])))];
+  const local = Object.values(localPtys).filter(Boolean).length;
+  const common = {
+    connections,
+    dbs,
+    online,
+    onNewConn: openNewConn,
+    onOpenConn: openConn,
+    onPin: togglePin,
+    onNewDb: newDb,
+    onOpenDb: (db: DbConn) => openDb(db),
+  };
   const homeView = (
     <HomeView
-      version={version}
-      connections={connections}
-      dbs={dbs}
-      onNewConn={openNewConn}
-      onOpenConn={openConn}
+      {...common}
+      local={local}
+      snippets={snippets}
+      notes={notes}
+      browse={browse}
       onLocal={() => openLocal()}
-      onNewDb={newDb}
-      onOpenDb={(db) => openDb(db)}
       onNote={newNote}
-      onPalette={() => setPalette(true)}
-      onSettings={openSettings}
+      onOpenNote={openNote}
     />
   );
+  const goStats = (c: Connection) => {
+    const t = tabsOfConn(c.id).slice(-1)[0];
+    if (t) wake(t.id, "stats", true);
+    else openTab({ id: newId(), kind: "session", connId: c.id, initialMode: "stats", autoConnect: true });
+  };
   // —— 命令面板的菜谱 ——
   // 每一项都指向一个已经存在的动作，面板本身不新增能力，只是把散在
   // 抽屉 / 页签 / 右键菜单里的入口收拢到一个搜索框里。
@@ -1118,7 +1293,13 @@ function App() {
       { id: "act:home", group: "动作", label: "开始页", hint: SHORTCUTS.newTab, run: openHome },
       { id: "act:note", group: "动作", label: "新建备忘", run: newNote },
       { id: "act:settings", group: "动作", label: "设置", hint: SHORTCUTS.settings, run: openSettings },
-      { id: "act:side", group: "动作", label: settings.sideCollapsed ? "展开侧栏" : "收起侧栏", hint: SHORTCUTS.sidebar, run: toggleSide },
+      {
+        id: "act:side",
+        group: "动作",
+        label: settings.sideCollapsed ? "展开侧栏" : "收起侧栏",
+        hint: SHORTCUTS.sidebar,
+        run: toggleSide,
+      },
       {
         id: "act:theme",
         group: "动作",
@@ -1141,134 +1322,240 @@ function App() {
   const openNoteIds = tabs.filter((tab) => tab.kind === "note").map((tab) => (tab as { noteId: string }).noteId);
 
   /** 此刻真连着的会话数：设置页要拿它提醒「重启会断」 */
-  const liveCount = Object.values(sessions).filter(Boolean).length;
-
+  const liveCount = Object.values(sessions).filter(Boolean).length + local;
+  const here = tabs.find((t) => t.id === activeTab);
+  const page =
+    here?.kind === "library"
+      ? here.page
+      : here?.kind === "session"
+        ? ({ term: "term", tunnel: "term", files: "files", stats: "stats", config: "connections" } as const)[
+            tabModes[here.id] || here.initialMode || "term"
+          ]
+        : here?.kind === "local"
+          ? "term"
+          : here?.kind === "db" || here?.kind === "dbconn"
+            ? "databases"
+            : here?.kind === "file" || here?.kind === "log"
+              ? "files"
+              : here?.kind === "conn"
+                ? "connections"
+                : here?.kind || "home";
+  const remote = here?.kind === "session" ? connections.find((c) => c.id === here.connId) : null;
+  const navigate = (target: "term" | "files" | "stats") => {
+    const usable = (id: string) => target === "files" || connections.find((c) => c.id === id)?.protocol === "ssh";
+    const tab = [here, ...[...tabs].reverse()].find((t) => t?.kind === "session" && usable(t.connId) && sessions[t.id]);
+    if (target === page && target !== "term") {
+      browse(target);
+      return;
+    }
+    if (target === "term") {
+      const localTab = tabs.find((t) => t.kind === "local" && localPtys[t.id]);
+      if (here?.kind === "local" && localPtys[here.id]) return;
+      if (!tab) {
+        if (localTab) focusTab(localTab.id);
+        else openLocal();
+        return;
+      }
+    }
+    if (tab) wake(tab.id, target, false);
+    else if (target !== "term") browse(target);
+  };
+  const rail = [
+    ["home", "首页", IconHome, openHome],
+    ["connections", "连接", IconServer, () => browse("connections")],
+    ["term", "终端", IconTerminal, () => navigate("term")],
+    ["files", "文件", IconFiles, () => navigate("files")],
+    [
+      "databases",
+      "数据库",
+      IconDatabase,
+      () => {
+        const db = tabs.find((t) => t.kind === "db" && sessions[t.id]);
+        if (page !== "databases" && db) focusTab(db.id);
+        else browse("databases");
+      },
+    ],
+    ["stats", "监控", IconGauge, () => navigate("stats")],
+    ["settings", "设置", IconSettings, openSettings],
+  ] as const;
+  const focusedTerm = zen && page === "term";
+  const showSide = page === "term" && !collapsed && !splitTab && !focusedTerm;
+  const peer = tabs.find(
+    (t) => t.id !== activeTab && (t.kind === "local" || t.kind === "session") && (sessions[t.id] || localPtys[t.id]),
+  );
+  const counts = jobs.flatMap((g) => g.tasks).filter(pending).length;
+  const failed = jobs.flatMap((g) => g.tasks).filter((t) => t.status === "fail").length;
   return (
-    <div className={`shell ${collapsed ? "collapsed" : ""}`}>
-      <aside className={`sidebar ${collapsed ? "collapsed" : ""}`}>
-        {collapsed ? (
+    <div className={"shell studio" + (focusedTerm ? " zen" : "") + (showSide ? " has-side" : "")}>
+      <button className="studio-logo" title="AzTerm · 首页" aria-label="AzTerm 首页" onClick={openHome}>
+        <Logo />
+      </button>
+      <header className="studio-top">
+        <div className="studio-tabs">
+          <TabBar
+            items={tabItems}
+            activeId={activeTab}
+            onSelect={focusTab}
+            onClose={closeTab}
+            onCloseMany={closeTabs}
+            splitId={splitTab}
+            splitDir={splitDir}
+            onSplit={putInSplit}
+            onEndSplit={endSplit}
+            onFlipDir={() => setSplitDir((one) => (one === "row" ? "col" : "row"))}
+            onBlank={openHome}
+          />
+          <button className="new-tab" title={`新标签 (${SHORTCUTS.newTab})`} aria-label="新标签" onClick={openHome}>
+            <IconPlus size={17} />
+          </button>
+        </div>
+        <span className="foot-spacer" />
+        {page === "term" && (
           <>
-            {/* 图标栏：新建、三个抽屉、设置、展开 */}
-            <div className="sidebar-top">
-              <button className="new-conn rail-btn" type="button" onClick={openNewConn} aria-label="新建连接" title={`新建连接 · ${SHORTCUTS.newConn}`}>
-                <IconPlus size={16} />
-              </button>
-            </div>
-            <div className="drawer-switch" role="tablist">
-              {DRAWERS.map((one) => (
-                <button
-                  key={one.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={peek === one.id}
-                  aria-label={one.label}
-                  title={one.title}
-                  className={peek === one.id ? "on" : ""}
-                  onClick={() => setPeek((now) => (now === one.id ? null : one.id))}
-                >
-                  {one.icon}
-                </button>
-              ))}
-            </div>
-            <div className="sidebar-section" />
-            <footer className="sidebar-foot">
-              <span className="engine-dot" data-ok={engineStatus.includes("ok")} title={engineStatus} />
-              {fresh && (
-                <button className="foot-btn foot-new-mini" type="button" onClick={openSettings} title={`${fresh.version} 可以更新了`}>
-                  <span className="foot-new-dot" />
-                </button>
-              )}
-              <button className="foot-btn" type="button" onClick={openSettings} aria-label="设置" title={`设置 · ${SHORTCUTS.settings}`}>
-                <IconSettings />
-              </button>
-              <button className="foot-btn" type="button" onClick={toggleSide} aria-label="展开侧栏" title={`展开侧栏 · ${SHORTCUTS.sidebar}`}>
-                <IconChevronRight />
-              </button>
-            </footer>
-          </>
-        ) : (
-          <>
-            {/* 主操作钉在最上面，跟着当前抽屉变 */}
-            <div className="sidebar-top">{drawerAction(drawer)}</div>
-
-            <div className="drawer-switch" role="tablist">
-              {DRAWERS.map((one) => (
-                <button
-                  key={one.id}
-                  type="button"
-                  role="tab"
-                  aria-selected={drawer === one.id}
-                  title={one.title}
-                  className={drawer === one.id ? "on" : ""}
-                  onClick={() => setDrawer(one.id)}
-                >
-                  {one.icon}{one.label}
-                </button>
-              ))}
-            </div>
-
-            <div className="sidebar-section">{drawerBody(drawer)}</div>
-
-        <footer className="sidebar-foot">
-          {/* 有新版就在这儿挂一条，不弹窗打断 —— 点了才去设置里更新 */}
-          {fresh ? (
             <button
-              className="foot-new"
-              type="button"
-              onClick={openSettings}
-              title={`${fresh.version} 可以更新了${fresh.notes ? `\n\n${fresh.notes}` : ""}`}
+              className="studio-btn command"
+              disabled={!peer && !splitTab}
+              title="在另一个会话旁显示"
+              onClick={() => (splitTab ? endSplit() : peer && putInSplit(peer.id))}
             >
-              <span className="foot-new-dot" />
-              有新版 {fresh.version}
+              {splitTab ? "退出分屏" : "分屏"}
             </button>
-          ) : (
-            <>
-              <span className="engine-dot" data-ok={engineStatus.includes("ok")} />
-              <span title={engineStatus}>{engineStatus.includes("ok") ? "引擎在线" : engineStatus}</span>
-            </>
-          )}
-          <span className="foot-spacer" />
-          <button className="foot-btn" type="button" onClick={openSettings} aria-label="设置" title={`设置 · ${SHORTCUTS.settings}`}>
-            <IconSettings />
-          </button>
-          <button className="foot-btn" type="button" onClick={toggleSide} aria-label="收起侧栏" title={`收起侧栏 · ${SHORTCUTS.sidebar}`}>
-            <IconArrowLeft />
-          </button>
-        </footer>
+            <button className="studio-btn command" title="Esc 退出专注" onClick={() => setZen((v) => !v)}>
+              {zen ? "退出专注" : "专注"}
+            </button>
           </>
         )}
-      </aside>
-
-      {/* 收缩态的浮层：内容和展开时那一栏是同一份 */}
-      {collapsed && peek && (
-        <>
-          <div className="side-pop-backdrop" onMouseDown={() => setPeek(null)} />
-          <div className="side-pop" role="dialog" aria-label={DRAWERS.find((one) => one.id === peek)?.title}>
-            <div className="side-pop-head">
-              <b>{DRAWERS.find((one) => one.id === peek)?.title}</b>
-              {drawerAction(peek)}
-              <button className="icon-btn sm" type="button" onClick={() => setPeek(null)} aria-label="收起"><IconX size={14} /></button>
-            </div>
-            <div className="side-pop-body">{drawerBody(peek)}</div>
+        {page === "term" && (
+          <button className="icon-btn" title={collapsed ? "展开侧栏" : "收起侧栏"} onClick={toggleSide}>
+            <IconServer size={16} />
+          </button>
+        )}
+        <button className="studio-btn command" onClick={() => setPalette(true)} title="命令面板">
+          <IconCommand size={15} />
+          命令面板 <kbd>{SHORTCUTS.palette}</kbd>
+        </button>
+        <button className="icon-btn" title="切换主题" onClick={() => changeMode(uiVariant === "light" ? "dark" : "light")}>
+          {uiVariant === "light" ? <IconMoon /> : <IconSun />}
+        </button>
+      </header>
+      <nav className="studio-nav">
+        {rail.map(([key, label, Icon, action]) => (
+          <button
+            key={key}
+            className={page === key ? "on" : ""}
+            onClick={action}
+            aria-label={label}
+            title={key === "settings" && fresh ? "有新版本 " + fresh.version : label}
+          >
+            <Icon size={19} />
+            {label}
+            {key === "settings" && fresh && <i />}
+          </button>
+        ))}
+      </nav>
+      {showSide && (
+        <aside className="sidebar">
+          <div className="drawer-switch">
+            {DRAWERS.map((d) => (
+              <button key={d.id} className={drawer === d.id ? "on" : ""} onClick={() => setDrawer(d.id)}>
+                {d.icon}
+                {d.label}
+              </button>
+            ))}
           </div>
-        </>
+          <div className="sidebar-top">{drawerAction(drawer)}</div>
+          <div className="sidebar-section">{drawerBody(drawer)}</div>
+        </aside>
+      )}
+      <footer className="studio-footer">
+        <span className="engine-dot" data-ok={engineStatus.includes("ok")} title={engineStatus} />
+        <span>{liveCount} 个活动会话</span>
+        {remote && (
+          <>
+            <code>
+              {remote.username}@{remote.host}:{remote.port}
+            </code>
+            <span>{remote.encoding || "UTF-8"}</span>
+          </>
+        )}
+        <span className="foot-spacer" />
+        <button onClick={() => browse("snippets")}>
+          <IconCommand size={13} />
+          指令
+        </button>
+        <button onClick={() => browse("notes")}>
+          <IconNote size={13} />
+          备忘
+        </button>
+        <button onClick={() => showJobs((v) => !v)}>
+          <IconSync size={13} />
+          传输 {counts}
+          {failed > 0 && <b>{failed} 失败</b>}
+        </button>
+      </footer>
+      {jobsOpen && (
+        <section className="studio-jobs">
+          <div className="studio-title">
+            <h3>传输任务</h3>
+            <button className="icon-btn" title="收起" onClick={() => showJobs(false)}>
+              <IconX />
+            </button>
+          </div>
+          {!jobs.length && <p className="page-hint">暂无传输任务</p>}
+          {jobs.map((g) => (
+            <section key={g.id}>
+              <div className="studio-actions">
+                <button
+                  className="studio-link"
+                  onClick={() => {
+                    wake(g.id, "files", false);
+                    showJobs(false);
+                  }}
+                >
+                  {tabItems.find((t) => t.id === g.id)?.label} · 文件管理器
+                </button>
+                {g.tasks.some(pending) && (
+                  <button className="btn-ghost sm" onClick={g.toggle}>
+                    {g.paused ? "继续" : "暂停"}
+                  </button>
+                )}
+                {g.tasks.some(pending) && (
+                  <button className="btn-ghost sm" onClick={g.cancel}>
+                    取消传输
+                  </button>
+                )}
+                {g.tasks.some((t) => t.status === "fail") && (
+                  <button className="btn-ghost sm" onClick={g.retry}>
+                    重试失败项
+                  </button>
+                )}
+                <button className="btn-ghost sm" onClick={g.clear}>
+                  清理记录
+                </button>
+              </div>
+              {g.total > 0 && <progress value={g.bytes} max={g.total} />}
+              {g.tasks.map((t) => (
+                <div key={t.id} className="studio-row">
+                  <code>
+                    {t.dir === "up" ? "↑" : "↓"} {t.to}
+                  </code>
+                  <small>{t.error || { done: "完成", fail: "失败", run: "传输中", wait: "排队中" }[t.status]}</small>
+                </div>
+              ))}
+            </section>
+          ))}
+        </section>
+      )}
+      {issue && (
+        <div role="alert" className="studio-alert">
+          {issue}
+          <button className="icon-btn" onClick={() => showIssue("")}>
+            <IconX />
+          </button>
+        </div>
       )}
 
       <main className="workspace">
-        <TabBar
-          items={tabItems}
-          activeId={activeTab}
-          onSelect={focusTab}
-          onClose={closeTab}
-          onCloseMany={closeTabs}
-          splitId={splitTab}
-          splitDir={splitDir}
-          onSplit={putInSplit}
-          onEndSplit={endSplit}
-          onFlipDir={() => setSplitDir((one) => (one === "row" ? "col" : "row"))}
-          onBlank={openHome}
-        />
-
         <div className={`tab-stack ${splitTab ? `split ${splitDir}` : ""}`}>
           {tabs.map((tab) => {
             const focused = tab.id === activeTab;
@@ -1284,14 +1571,14 @@ function App() {
                 key={tab.id}
                 style={{
                   display: on ? "flex" : "none",
-                  ...(on && splitTab
-                    ? { order: first ? 1 : 3, flex: `0 0 ${(first ? splitRatio : 1 - splitRatio) * 100}%` }
-                    : {}),
+                  ...(on && splitTab ? { order: first ? 1 : 3, flex: `0 0 ${(first ? splitRatio : 1 - splitRatio) * 100}%` } : {}),
                 }}
                 // 点哪半哪半得焦点，跟窗口管理器一个手感
-                onMouseDownCapture={() => { if (inSplit) focusTab(tab.id); }}
+                onMouseDownCapture={() => {
+                  if (inSplit) focusTab(tab.id);
+                }}
               >
-                {content}
+                <Suspense fallback={<p className="page-hint">正在打开…</p>}>{content}</Suspense>
               </div>
             );
 
@@ -1300,6 +1587,9 @@ function App() {
               if (!conn) return null;
               return pane(
                 <SessionView
+                  tabId={tab.id}
+                  hosts={connections}
+                  selectHost={(c, mode) => (mode === "stats" ? goStats(c) : openConnFiles(c))}
                   conn={conn}
                   active={focused}
                   visible={on}
@@ -1315,7 +1605,7 @@ function App() {
                   autoConnect={tab.autoConnect}
                   wake={wakes[tab.id]}
                   onMode={(next) => setTabModes((map) => (map[tab.id] === next ? map : { ...map, [tab.id]: next }))}
-                  jump={conn.jumpId ? connections.find((one) => one.id === conn.jumpId) ?? null : null}
+                  jump={conn.jumpId ? (connections.find((one) => one.id === conn.jumpId) ?? null) : null}
                   onSession={(sessionId) => handleSession(tab.id, sessionId)}
                   onEditFile={(side, path) => openEditor(tab.id, side, path)}
                   onOpenLog={(path) => openLog(tab.id, path)}
@@ -1354,6 +1644,10 @@ function App() {
               if (!db) return null;
               return pane(
                 <DbView
+                  sshSessionId={
+                    sessions[tabs.find((t) => t.kind === "session" && t.connId === db.sshId && sessions[t.id])?.id || ""] || undefined
+                  }
+                  request={dbRequests[tab.id]}
                   db={db}
                   active={focused}
                   initialMode={tab.initialMode}
@@ -1382,6 +1676,7 @@ function App() {
               return pane(
                 <ConnectionPage
                   conn={null}
+                  template={tab.template}
                   status="idle"
                   onSave={(next, connect) => createConnFromTab(tab.id, next, connect)}
                   onDelete={handleDeleteConn}
@@ -1391,12 +1686,58 @@ function App() {
               );
             }
 
+            if (tab.kind === "library") {
+              const section = tab.page;
+              if (section === "snippets" || section === "notes")
+                return pane(
+                  <div className="studio-page">
+                    <div className="studio-title">
+                      <h2>{titles[section]}</h2>
+                      {drawerAction(section)}
+                    </div>
+                    {drawerBody(section)}
+                  </div>,
+                );
+              return pane(
+                <LibraryView
+                  {...common}
+                  page={section}
+                  clone={(c) =>
+                    openTab({
+                      id: newId(),
+                      kind: "conn",
+                      connId: null,
+                      template: {
+                        ...c,
+                        id: "",
+                        credentialKey: undefined,
+                        name: c.name + " 副本",
+                        tunnels: undefined,
+                        initCommand: undefined,
+                        pinned: false,
+                        lastUsedAt: undefined,
+                      },
+                    })
+                  }
+                  edit={openConnEdit}
+                  files={openConnFiles}
+                  stats={goStats}
+                  remove={handleDeleteConn}
+                  editDb={(d) => openDb(d, "config")}
+                  removeDb={handleDeleteDb}
+                  dbLive={(id) => dbStatusOf(id) === "live"}
+                />,
+              );
+            }
             if (tab.kind === "home") return pane(homeView);
 
             if (tab.kind === "settings") {
               return pane(
                 <Settings
                   mode={mode}
+                  settings={settings}
+                  updateSettings={changeSettings}
+                  editing={tabs.some((t) => ["session", "db", "note", "file"].includes(t.kind))}
                   onModeChange={changeMode}
                   idleMinutes={settings.idleMinutes}
                   onIdleChange={(idleMinutes) => changeSettings({ idleMinutes })}
@@ -1437,13 +1778,12 @@ function App() {
             if (tab.kind === "file") {
               // 远程文件跟着那条连接的编码走：GBK 的机器上开出来的配置文件就该按 GBK 读
               const owner = tabs.find((one) => one.id === tab.sourceTabId);
-              const ownerConn =
-                owner?.kind === "session" ? connections.find((one) => one.id === owner.connId) : undefined;
+              const ownerConn = owner?.kind === "session" ? connections.find((one) => one.id === owner.connId) : undefined;
               return pane(
                 <FileEditor
                   side={tab.side}
                   path={tab.path}
-                  sessionId={tab.side === "remote" ? sessions[tab.sourceTabId] ?? null : null}
+                  sessionId={tab.side === "remote" ? (sessions[tab.sourceTabId] ?? null) : null}
                   defaultEncoding={tab.side === "remote" ? ownerConn?.encoding : undefined}
                   onDirtyChange={(dirty) => markDirty(tab.id, dirty)}
                   onClose={() => closeTab(tab.id)}
@@ -1454,8 +1794,7 @@ function App() {
             if (tab.kind === "log") {
               // 日志跟着那条连接的编码走：GBK 的机器上打出来的日志就该按 GBK 解
               const owner = tabs.find((one) => one.id === tab.sourceTabId);
-              const ownerConn =
-                owner?.kind === "session" ? connections.find((one) => one.id === owner.connId) : undefined;
+              const ownerConn = owner?.kind === "session" ? connections.find((one) => one.id === owner.connId) : undefined;
               return pane(
                 <LogView
                   path={tab.path}
@@ -1469,7 +1808,13 @@ function App() {
             const note = notes.find((one) => one.id === tab.noteId);
             if (!note) return null;
             return pane(
-              <NoteView key={note.id} note={note} onChange={(next) => setNotes(saveNote(next))} onDelete={handleDeleteNote} />,
+              <NoteView
+                dirty={(value) => markDirty(tab.id, value)}
+                key={note.id}
+                note={note}
+                onChange={(next) => setNotes(saveNote(next))}
+                onDelete={handleDeleteNote}
+              />,
             );
           })}
 

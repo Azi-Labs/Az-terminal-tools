@@ -1,14 +1,14 @@
 {
   "name": "az-term",
   "private": true,
-  "version": "0.9.0",
+  "version": "1.0.0",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "node --test scripts/release-notes.test.mjs",
+    "test": "node --test scripts/release-notes.test.mjs scripts/workspace.test.mjs",
     "notes": "node scripts/release-notes.mjs"
   },
   "dependencies": {

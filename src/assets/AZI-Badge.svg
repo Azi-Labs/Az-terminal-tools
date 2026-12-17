@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="954" height="954" viewBox="-477 -477 954 954" role="img" aria-label="AZI badge">
+  <title>AZI badge</title>
+  <defs>
+    <linearGradient id="aziBrand" gradientUnits="userSpaceOnUse" x1="-325.313218" y1="-348.855716" x2="325.313218" y2="348.855716">
+      <stop id="start" offset="0%" stop-color="#4a7bf5"/>
+      <stop id="brand" offset="50%" stop-color="#3859dc"/>
+      <stop id="end" offset="100%" stop-color="#5841c8"/>
+    </linearGradient>
+    <style>
+      @media (prefers-color-scheme: dark) {
+        #start { stop-color: #789aff; }
+        #brand { stop-color: #5575ea; }
+        #end { stop-color: #674bd8; }
+      }
+    </style>
+  </defs>
+  <circle r="477" fill="url(#aziBrand)"/>
+  <!-- The outer arcs of the lettering share a radius of 425 around the origin. -->
+  <g fill="#ffffff" fill-rule="evenodd">
+    <path id="A" d="M-195 -377.624152 L-160 393.732142 A425 425 0 0 1 -252 342.229455 V134 Q-252 131 -255 131 H-334 Q-337 131 -337 134 V258.951733 A425 425 0 0 1 -195 -377.624152 Z M-299 -165 Q-296 -173 -293 -165 L-254 -5 Q-253 -1 -257 -1 H-342 Q-346 -1 -345 -5 Z"/>
+    <path id="Z" d="M-162 -392.913476 A425 425 0 0 1 176 -386.84493 V-187 Q176 -185 175 -183 L17 136 H174 Q176 136 176 138 V386.84493 A425 425 0 0 1 -128 405.266579 V154 Q-128 151 -126 148 L38 -190 H-160 Q-162 -190 -162 -192 Z"/>
+    <path id="I" d="M208 -370.622449 A425 425 0 0 1 407.41134 -121 H357 Q354 -121 354 -118 V133 Q354 136 357 136 H402.652456 A425 425 0 0 1 208 370.622449 V139 Q208 136 211 136 H249 Q252 136 252 133 V-118 Q252 -121 249 -121 H211 Q208 -121 208 -124 Z"/>
+  </g>
+</svg>

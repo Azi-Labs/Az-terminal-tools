@@ -98,11 +98,7 @@ async fn splice(
     use std::sync::atomic::Ordering;
     let peer = tcp.peer_addr().map(|a| a.ip().to_string()).unwrap_or_else(|_| "127.0.0.1".into());
     // 开通道时借一下锁，之后的字节搬运不占锁
-    let opened = handle
-        .lock()
-        .await
-        .channel_open_direct_tcpip(dest_host, dest_port as u32, peer, 0)
-        .await;
+    let opened = handle.lock().await.channel_open_direct_tcpip(dest_host, dest_port as u32, peer, 0).await;
     let channel = match opened {
         Ok(channel) => channel,
         Err(_) => return,
@@ -183,15 +179,12 @@ pub async fn tunnel_open(
     ssh: tauri::State<'_, SshState>,
     state: tauri::State<'_, TunnelState>,
     session_id: String,
-    spec: TunnelSpec,
-) -> Result<(), SshError> {
+    mut spec: TunnelSpec,
+) -> Result<u16, SshError> {
     if state.running.lock().await.contains_key(&spec.id) {
         return Err(SshError::plain("这条隧道已经开着了"));
     }
-    let handle = ssh
-        .handle_of(&session_id)
-        .await
-        .ok_or_else(|| SshError::plain("SSH 会话不在了，先连上再开隧道"))?;
+    let handle = ssh.handle_of(&session_id).await.ok_or_else(|| SshError::plain("SSH 会话不在了，先连上再开隧道"))?;
 
     let (stop, _) = broadcast::channel::<()>(4);
     let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
@@ -208,11 +201,7 @@ pub async fn tunnel_open(
                 spec.dest_port,
             )
             .await;
-            let asked = handle
-                .lock()
-                .await
-                .tcpip_forward(spec.listen_host.clone(), spec.listen_port as u32)
-                .await;
+            let asked = handle.lock().await.tcpip_forward(spec.listen_host.clone(), spec.listen_port as u32).await;
             if let Err(e) = asked {
                 // 服务器不肯：刚登记的落点得撤掉，不然它会截胡之后同端口的另一条隧道
                 ssh.drop_remote_forward(&session_id, &spec.listen_host, spec.listen_port as u32).await;
@@ -225,6 +214,7 @@ pub async fn tunnel_open(
                 .await
                 .map_err(|e| SshError::new(&format!("本机 {bind} 监听不了，端口可能被占了"), e))?;
 
+            spec.listen_port = listener.local_addr().map_err(|e| SshError::new("读取监听端口失败", e))?.port();
             let stop_tx = stop.clone();
             let counter = active.clone();
             let job = spec.clone();
@@ -287,13 +277,11 @@ pub async fn tunnel_open(
         other => return Err(SshError::plain(&format!("不认识的隧道类型：{other}"))),
     }
 
+    let port = spec.listen_port;
     let id = spec.id.clone();
-    state.running.lock().await.insert(
-        id.clone(),
-        Running { spec, session_id: session_id.clone(), stop, active },
-    );
+    state.running.lock().await.insert(id.clone(), Running { spec, session_id: session_id.clone(), stop, active });
     emit(&app, &session_id, &id, "open", 0, None);
-    Ok(())
+    Ok(port)
 }
 
 /// 停一条隧道

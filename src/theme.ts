@@ -1,3 +1,4 @@
+import { storageError } from "./store";
 /**
  * 主题：浅色 / 深色 / 跟随系统，三档。
  * 键是 Az-term 自己的，不再跟网页共用 —— 桌面 app 想深色，网站想浅色，各管各的。
@@ -7,16 +8,14 @@ export type ThemeMode = "light" | "dark" | "system";
 
 const KEY = "az-term-theme";
 
-const systemPrefersDark = () =>
-  typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches;
+const systemPrefersDark = () => typeof matchMedia === "function" && matchMedia("(prefers-color-scheme: dark)").matches;
 
 export function getMode(): ThemeMode {
   try {
     const saved = localStorage.getItem(KEY);
     if (saved === "dark" || saved === "light" || saved === "system") return saved;
   } catch {}
-  // 桌面终端默认深色（终端天生该是深的）
-  return "dark";
+  return "system";
 }
 
 /** 三档 → 真正落到 DOM 上的两态 */
@@ -30,10 +29,12 @@ export function applyMode(mode: ThemeMode) {
 }
 
 export function setMode(mode: ThemeMode) {
-  applyMode(mode);
   try {
     localStorage.setItem(KEY, mode);
-  } catch {}
+  } catch {
+    throw storageError("主题偏好保存失败，请检查本地存储空间");
+  }
+  applyMode(mode);
 }
 
 /** 首帧前调用，避免闪烁 */

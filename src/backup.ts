@@ -1,3 +1,4 @@
+import { importBatch } from "./store";
 import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import {
@@ -85,9 +86,7 @@ export async function exportAll(passphrase?: string): Promise<string | null> {
   });
   if (!path) return null;
   const plain = JSON.stringify(collect(), null, 2);
-  const content = sealed
-    ? await invoke<string>("vault_seal", { plaintext: plain, passphrase })
-    : plain;
+  const content = sealed ? await invoke<string>("vault_seal", { plaintext: plain, passphrase }) : plain;
   await invoke("local_write_text", { path, content, encoding: "utf-8" });
   return path;
 }
@@ -145,6 +144,7 @@ function cleanConn(raw: Record<string, unknown>): Connection | null {
   return {
     id: typeof raw.id === "string" && raw.id ? raw.id : newId(),
     name: (typeof raw.name === "string" && raw.name.trim()) || host,
+    environment: raw.environment === "production" || raw.environment === "test" ? raw.environment : undefined,
     protocol: raw.protocol === "sftp" || raw.protocol === "ftp" ? raw.protocol : "ssh",
     host,
     port: Number.isFinite(port) && port > 0 && port < 65536 ? port : 22,
@@ -159,10 +159,7 @@ function cleanConn(raw: Record<string, unknown>): Connection | null {
     // 真要防「拿别人的文件」，丢一个 initCommand 也不顶用 —— 上面 jumpId 和
     // tunnels 本来就没还原，这个格式从来就不保证能完整搬运别人的配置。
     // 只截断到一屏能看完的长度，配置页上那一栏一眼扫得到，藏不住长脚本。
-    initCommand:
-      typeof raw.initCommand === "string" && raw.initCommand.trim()
-        ? raw.initCommand.trim().slice(0, 1000)
-        : undefined,
+    initCommand: typeof raw.initCommand === "string" && raw.initCommand.trim() ? raw.initCommand.trim().slice(0, 1000) : undefined,
     persist: raw.persist === "tmux" || raw.persist === "screen" ? raw.persist : undefined,
     pinned: !!raw.pinned,
     createdAt: Number(raw.createdAt) || Date.now(),
@@ -194,8 +191,7 @@ export async function pickBackup(): Promise<{ path: string; content: string; sea
 }
 
 /** 拿口令把加密的那种解开，返回里面的明文 JSON */
-export const unseal = (content: string, passphrase: string) =>
-  invoke<string>("vault_open", { sealed: content, passphrase });
+export const unseal = (content: string, passphrase: string) => invoke<string>("vault_open", { sealed: content, passphrase });
 
 /**
  * 套用一份（已经是明文的）备份：按 id 覆盖同一条，其余追加。
@@ -213,98 +209,82 @@ export async function applyBackup(content: string): Promise<ImportResult> {
     throw new Error("这不像是 AzTerm 导出的备份文件");
   }
 
-  const result: ImportResult = { connections: 0, snippets: 0, notes: 0, bookmarks: 0, settings: false, dbs: 0 };
+  return importBatch(() => {
+    const result: ImportResult = { connections: 0, snippets: 0, notes: 0, bookmarks: 0, settings: false, dbs: 0 };
 
-  if (isArray(backup.connections)) {
-    for (const raw of backup.connections) {
-      const conn = cleanConn((raw ?? {}) as unknown as Record<string, unknown>);
-      if (conn) { saveConnection(conn); result.connections += 1; }
+    if (isArray(backup.connections)) {
+      for (const raw of backup.connections) {
+        const conn = cleanConn((raw ?? {}) as unknown as Record<string, unknown>);
+        if (conn) {
+          saveConnection(conn);
+          result.connections += 1;
+        }
+      }
     }
-  }
-  if (isArray(backup.snippets)) {
-    for (const raw of backup.snippets as Snippet[]) {
-      if (typeof raw?.command !== "string" || !raw.command.trim()) continue;
-      saveSnippet({
-        id: raw.id || newId(),
-        title: raw.title?.trim() || raw.command.trim().slice(0, 24),
-        command: raw.command,
-        tag: raw.tag?.trim() || "常用",
-        createdAt: Number(raw.createdAt) || Date.now(),
-      });
-      result.snippets += 1;
+    if (isArray(backup.snippets)) {
+      for (const raw of backup.snippets as Snippet[]) {
+        if (typeof raw?.command !== "string" || !raw.command.trim()) continue;
+        saveSnippet({
+          id: raw.id || newId(),
+          title: raw.title?.trim() || raw.command.trim().slice(0, 24),
+          command: raw.command,
+          tag: raw.tag?.trim() || "常用",
+          createdAt: Number(raw.createdAt) || Date.now(),
+        });
+        result.snippets += 1;
+      }
     }
-  }
-  if (isArray(backup.notes)) {
-    for (const raw of backup.notes as Note[]) {
-      if (typeof raw?.body !== "string" && typeof raw?.title !== "string") continue;
-      saveNote({
-        id: raw.id || newId(),
-        title: raw.title ?? "",
-        body: raw.body ?? "",
-        updatedAt: Number(raw.updatedAt) || Date.now(),
-      });
-      result.notes += 1;
+    if (isArray(backup.notes)) {
+      for (const raw of backup.notes as Note[]) {
+        if (typeof raw?.body !== "string" && typeof raw?.title !== "string") continue;
+        saveNote({
+          id: raw.id || newId(),
+          title: raw.title ?? "",
+          body: raw.body ?? "",
+          updatedAt: Number(raw.updatedAt) || Date.now(),
+        });
+        result.notes += 1;
+      }
     }
-  }
-  if (isArray(backup.bookmarks)) {
-    for (const raw of backup.bookmarks as Bookmark[]) {
-      if (!raw?.path || !raw?.scope) continue;
-      saveBookmark({ id: raw.id || newId(), scope: raw.scope, path: raw.path, label: raw.label || raw.path });
-      result.bookmarks += 1;
+    if (isArray(backup.bookmarks)) {
+      for (const raw of backup.bookmarks as Bookmark[]) {
+        if (!raw?.path || !raw?.scope) continue;
+        saveBookmark({ id: raw.id || newId(), scope: raw.scope, path: raw.path, label: raw.label || raw.path });
+        result.bookmarks += 1;
+      }
     }
-  }
-  if (isArray(backup.dbs)) {
-    for (const raw of backup.dbs as Partial<DbConn>[]) {
-      const kind = raw?.kind === "mysql" || raw?.kind === "postgres" || raw?.kind === "redis" ? raw.kind : null;
-      const host = typeof raw?.host === "string" ? raw.host.trim() : "";
-      if (!kind || !host) continue;
-      const port = Number(raw.port);
-      saveDb({
-        id: typeof raw.id === "string" && raw.id ? raw.id : newId(),
-        kind,
-        name: (typeof raw.name === "string" && raw.name.trim()) || host,
-        host,
-        port: Number.isFinite(port) && port > 0 && port < 65536 ? port : 3306,
-        username: typeof raw.username === "string" ? raw.username : "",
-        database: typeof raw.database === "string" && raw.database ? raw.database : undefined,
-        color: typeof raw.color === "string" && raw.color ? raw.color : COLORS[0],
-        group: (typeof raw.group === "string" && raw.group.trim()) || DEFAULT_GROUP,
-        createdAt: Number(raw.createdAt) || Date.now(),
-        lastUsedAt: Number(raw.lastUsedAt) || undefined,
-      });
-      result.dbs += 1;
+    if (isArray(backup.dbs)) {
+      for (const raw of backup.dbs as Partial<DbConn>[]) {
+        const kind = raw?.kind === "mysql" || raw?.kind === "postgres" || raw?.kind === "redis" ? raw.kind : null;
+        const host = typeof raw?.host === "string" ? raw.host.trim() : "";
+        if (!kind || !host) continue;
+        const port = Number(raw.port);
+        saveDb({
+          id: typeof raw.id === "string" && raw.id ? raw.id : newId(),
+          kind,
+          name: (typeof raw.name === "string" && raw.name.trim()) || host,
+          host,
+          port: Number.isFinite(port) && port > 0 && port < 65536 ? port : kind === "postgres" ? 5432 : kind === "redis" ? 6379 : 3306,
+          username: typeof raw.username === "string" ? raw.username : "",
+          sshId: typeof raw.sshId === "string" ? raw.sshId : undefined,
+          database: typeof raw.database === "string" && raw.database ? raw.database : undefined,
+          color: typeof raw.color === "string" && raw.color ? raw.color : COLORS[0],
+          group: (typeof raw.group === "string" && raw.group.trim()) || DEFAULT_GROUP,
+          createdAt: Number(raw.createdAt) || Date.now(),
+          lastUsedAt: Number(raw.lastUsedAt) || undefined,
+        });
+        result.dbs += 1;
+      }
     }
-  }
-  if (isArray(backup.dbs)) {
-    for (const raw of backup.dbs as Partial<DbConn>[]) {
-      const kind = raw?.kind === "mysql" || raw?.kind === "postgres" || raw?.kind === "redis" ? raw.kind : null;
-      const host = typeof raw?.host === "string" ? raw.host.trim() : "";
-      if (!kind || !host) continue;
-      const port = Number(raw.port);
-      saveDb({
-        id: typeof raw.id === "string" && raw.id ? raw.id : newId(),
-        kind,
-        name: (typeof raw.name === "string" && raw.name.trim()) || host,
-        host,
-        port: Number.isFinite(port) && port > 0 && port < 65536 ? port : 3306,
-        username: typeof raw.username === "string" ? raw.username : "",
-        database: typeof raw.database === "string" && raw.database ? raw.database : undefined,
-        color: typeof raw.color === "string" && raw.color ? raw.color : COLORS[0],
-        group: (typeof raw.group === "string" && raw.group.trim()) || DEFAULT_GROUP,
-        createdAt: Number(raw.createdAt) || Date.now(),
-        lastUsedAt: Number(raw.lastUsedAt) || undefined,
-      });
-      result.dbs += 1;
+    if (backup.settings && typeof backup.settings === "object") {
+      // 全局热键、网盘地址 / 账号 / 上次同步时间是这台机器自己的事，不该被别的机器的备份改掉
+      const { hotkey: _hotkey, syncUrl: _url, syncUser: _user, syncedAt: _at, ...portable } = backup.settings as Partial<AppSettings>;
+      saveSettings({ ...loadSettings(), ...portable });
+      result.settings = true;
     }
-  }
-  if (backup.settings && typeof backup.settings === "object") {
-    // 全局热键、网盘地址 / 账号 / 上次同步时间是这台机器自己的事，不该被别的机器的备份改掉
-    const { hotkey: _hotkey, syncUrl: _url, syncUser: _user, syncedAt: _at, ...portable } = backup.settings as Partial<AppSettings>;
-    saveSettings({ ...loadSettings(), ...portable });
-    result.settings = true;
-  }
 
-  return result;
+    return result;
+  });
 }
 
 /** ~/.ssh/config 里的一台机器 */
@@ -429,11 +409,7 @@ export async function syncPush(url: string, username: string, passphrase: string
  * 不做三方合并，一个人用的工具里，「上次在哪台机器上改的」他自己清楚，
  * 替他猜反而会把东西弄丢。
  */
-export async function syncPull(
-  url: string,
-  username: string,
-  passphrase: string,
-): Promise<ImportResult | null> {
+export async function syncPull(url: string, username: string, passphrase: string): Promise<ImportResult | null> {
   const got = await invoke<{ content: string | null }>("sync_get_saved", { url, username });
   if (got.content === null) return null;
   const plain = await unseal(got.content, passphrase);

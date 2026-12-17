@@ -31,6 +31,7 @@ enum Client {
 struct Db {
     kind: String,
     client: Mutex<Client>,
+    running: Mutex<Option<(String, tokio::sync::oneshot::Sender<()>)>>,
 }
 
 #[derive(Default)]
@@ -102,13 +103,7 @@ pub struct DbSchema {
 }
 
 async fn db_of(state: &DbState, session_id: &str) -> Result<Arc<Db>, SshError> {
-    state
-        .dbs
-        .lock()
-        .await
-        .get(session_id)
-        .cloned()
-        .ok_or_else(|| SshError::plain("这条数据库连接已经断了，重新连一下"))
+    state.dbs.lock().await.get(session_id).cloned().ok_or_else(|| SshError::plain("这条数据库连接已经断了，重新连一下"))
 }
 
 /// mysql 的值 → 文本
@@ -138,7 +133,11 @@ fn mysql_text(value: mysql_async::Value) -> Option<String> {
         Time(neg, days, h, i, s, us) => {
             let hours = days * 24 + h as u32;
             let sign = if neg { "-" } else { "" };
-            if us == 0 { format!("{sign}{hours:02}:{i:02}:{s:02}") } else { format!("{sign}{hours:02}:{i:02}:{s:02}.{us:06}") }
+            if us == 0 {
+                format!("{sign}{hours:02}:{i:02}:{s:02}")
+            } else {
+                format!("{sign}{hours:02}:{i:02}:{s:02}.{us:06}")
+            }
         }
     })
 }
@@ -151,24 +150,34 @@ fn limit_of(limit: Option<u32>) -> usize {
     limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT) as usize
 }
 
+fn append_row(rows: &mut Vec<Vec<Option<String>>>, cells: Vec<Option<String>>, budget: &mut usize) -> bool {
+    let bytes = cells.iter().map(|cell| 24 + cell.as_ref().map_or(0, String::len)).sum::<usize>();
+    if bytes > *budget {
+        return false;
+    }
+    *budget -= bytes;
+    rows.push(cells);
+    true
+}
+
 async fn run_mysql(conn: &mut mysql_async::Conn, sql: &str, limit: usize) -> Result<DbResult, SshError> {
     use mysql_async::prelude::Queryable;
     let started = Instant::now();
     let mut result = conn.query_iter(sql).await.map_err(|e| SshError::new("查询出错", e))?;
-    let columns: Vec<String> = result
-        .columns()
-        .map(|cols| cols.iter().map(|c| c.name_str().into_owned()).collect())
-        .unwrap_or_default();
+    let columns: Vec<String> =
+        result.columns().map(|cols| cols.iter().map(|c| c.name_str().into_owned()).collect()).unwrap_or_default();
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut truncated = false;
+    let mut budget = 8 * 1024 * 1024;
     if !columns.is_empty() {
         while let Some(row) = result.next().await.map_err(|e| SshError::new("读结果出错", e))? {
-            if rows.len() >= limit {
+            if truncated || rows.len() >= limit {
                 truncated = true;
                 // 后面的行不要了，但得读完，不然连接就卡在这个结果集上
                 continue;
             }
-            rows.push(row.unwrap().into_iter().map(mysql_text).collect());
+            let cells = row.unwrap().into_iter().map(mysql_text).collect();
+            truncated = !append_row(&mut rows, cells, &mut budget);
         }
     }
     let affected = if columns.is_empty() { Some(result.affected_rows()) } else { None };
@@ -180,27 +189,34 @@ async fn run_mysql(conn: &mut mysql_async::Conn, sql: &str, limit: usize) -> Res
 async fn run_pg(client: &tokio_postgres::Client, sql: &str, limit: usize) -> Result<DbResult, SshError> {
     use tokio_postgres::SimpleQueryMessage;
     let started = Instant::now();
-    let messages = client.simple_query(sql).await.map_err(|e| SshError::new("查询出错", e))?;
+    use futures_util::TryStreamExt;
+    let messages = client.simple_query_raw(sql).await.map_err(|e| SshError::new("查询出错", e))?;
     let mut columns: Vec<String> = Vec::new();
     let mut rows: Vec<Vec<Option<String>>> = Vec::new();
     let mut truncated = false;
     let mut affected: Option<u64> = None;
     let mut took_first = false;
-    for message in messages {
+    let mut budget = 8 * 1024 * 1024;
+    tokio::pin!(messages);
+    while let Some(message) = messages.try_next().await.map_err(|e| SshError::new("读取结果失败", e))? {
         match message {
+            SimpleQueryMessage::RowDescription(cols) if !took_first => {
+                columns = cols.iter().map(|c| c.name().to_string()).collect();
+            }
             SimpleQueryMessage::Row(row) => {
                 if columns.is_empty() && !took_first {
                     columns = row.columns().iter().map(|c| c.name().to_string()).collect();
                 }
                 // 只展示第一个有行的结果集
-                if took_first && columns.len() != row.columns().len() {
+                if took_first {
                     continue;
                 }
-                if rows.len() >= limit {
+                if truncated || rows.len() >= limit {
                     truncated = true;
                     continue;
                 }
-                rows.push((0..row.len()).map(|i| row.get(i).map(str::to_string)).collect());
+                let cells = (0..row.len()).map(|i| row.get(i).map(str::to_string)).collect();
+                truncated = !append_row(&mut rows, cells, &mut budget);
             }
             SimpleQueryMessage::CommandComplete(n) => {
                 if columns.is_empty() {
@@ -232,6 +248,7 @@ pub async fn db_connect(state: tauri::State<'_, DbState>, spec: DbSpec) -> Resul
         "mysql" => {
             let mut opts = mysql_async::OptsBuilder::default()
                 .ip_or_hostname(host.clone())
+                .prefer_socket(false)
                 .tcp_port(spec.port)
                 .user(Some(spec.username.clone()))
                 .pass(secret.clone());
@@ -240,7 +257,9 @@ pub async fn db_connect(state: tauri::State<'_, DbState>, spec: DbSpec) -> Resul
             }
             let conn = tokio::time::timeout(CONNECT_LIMIT, mysql_async::Conn::new(opts))
                 .await
-                .map_err(|_| SshError::plain("连接超时：主机、端口对不对？只对内网开放的话先在那台服务器的隧道页开一条本地转发"))?
+                .map_err(|_| {
+                    SshError::plain("连接超时：主机、端口对不对？只对内网开放的话先在那台服务器的隧道页开一条本地转发")
+                })?
                 .map_err(|e| SshError::new("MySQL 连不上", e))?;
             let (major, minor, patch) = conn.server_version();
             let db = spec.database.clone().filter(|d| !d.trim().is_empty());
@@ -262,7 +281,9 @@ pub async fn db_connect(state: tauri::State<'_, DbState>, spec: DbSpec) -> Resul
             config.dbname(&dbname);
             let (client, connection) = tokio::time::timeout(CONNECT_LIMIT, config.connect(tokio_postgres::NoTls))
                 .await
-                .map_err(|_| SshError::plain("连接超时：主机、端口对不对？只对内网开放的话先在那台服务器的隧道页开一条本地转发"))?
+                .map_err(|_| {
+                    SshError::plain("连接超时：主机、端口对不对？只对内网开放的话先在那台服务器的隧道页开一条本地转发")
+                })?
                 .map_err(|e| SshError::new("PostgreSQL 连不上", e))?;
             // 连接本身是个要一直跑的任务；断开时 abort 它
             let task = tauri::async_runtime::spawn(async move {
@@ -278,7 +299,13 @@ pub async fn db_connect(state: tauri::State<'_, DbState>, spec: DbSpec) -> Resul
             (Client::Pg(client, task), version, Some(dbname))
         }
         "redis" => {
-            let db_index = spec.database.as_deref().map(str::trim).filter(|d| !d.is_empty()).and_then(|d| d.parse::<i64>().ok()).unwrap_or(0);
+            let db_index = spec
+                .database
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+                .and_then(|d| d.parse::<i64>().ok())
+                .unwrap_or(0);
             let info = redis::ConnectionInfo {
                 addr: redis::ConnectionAddr::Tcp(host.clone(), spec.port),
                 redis: redis::RedisConnectionInfo {
@@ -291,7 +318,9 @@ pub async fn db_connect(state: tauri::State<'_, DbState>, spec: DbSpec) -> Resul
             let client = redis::Client::open(info).map_err(|e| SshError::new("Redis 地址不对", e))?;
             let mut conn = tokio::time::timeout(CONNECT_LIMIT, client.get_multiplexed_tokio_connection())
                 .await
-                .map_err(|_| SshError::plain("连接超时：主机、端口对不对？只对内网开放的话先在那台服务器的隧道页开一条本地转发"))?
+                .map_err(|_| {
+                    SshError::plain("连接超时：主机、端口对不对？只对内网开放的话先在那台服务器的隧道页开一条本地转发")
+                })?
                 .map_err(|e| SshError::new("Redis 连不上", e))?;
             // 先 PING 一下：密码不对在这一步才会暴露
             let pong: String = redis::cmd("PING")
@@ -304,7 +333,9 @@ pub async fn db_connect(state: tauri::State<'_, DbState>, spec: DbSpec) -> Resul
                 .query_async::<String>(&mut conn)
                 .await
                 .ok()
-                .and_then(|text| text.lines().find_map(|l| l.strip_prefix("redis_version:").map(|v| v.trim().to_string())))
+                .and_then(|text| {
+                    text.lines().find_map(|l| l.strip_prefix("redis_version:").map(|v| v.trim().to_string()))
+                })
                 .map(|v| format!("Redis {v}"))
                 .unwrap_or_else(|| "Redis".into());
             (Client::Redis(conn), version, Some(db_index.to_string()))
@@ -315,15 +346,14 @@ pub async fn db_connect(state: tauri::State<'_, DbState>, spec: DbSpec) -> Resul
     // 认证过了才存，跟 SSH 一个规矩
     if spec.remember {
         if let Some(pass) = typed.as_deref() {
-            crate::creds::save(&spec.conn_id, pass);
+            crate::creds::save(&spec.conn_id, pass)?;
         }
     }
 
-    state
-        .dbs
-        .lock()
-        .await
-        .insert(spec.session_id.clone(), Arc::new(Db { kind: spec.kind.clone(), client: Mutex::new(client) }));
+    state.dbs.lock().await.insert(
+        spec.session_id.clone(),
+        Arc::new(Db { kind: spec.kind.clone(), client: Mutex::new(client), running: Mutex::new(None) }),
+    );
     Ok(DbOpened { session_id: spec.session_id, server, database })
 }
 
@@ -332,7 +362,9 @@ pub async fn db_close(state: tauri::State<'_, DbState>, session_id: String) -> R
     let Some(db) = state.dbs.lock().await.remove(&session_id) else {
         return Ok(());
     };
-    // 别人还握着 Arc（一条查询正在跑）就等它完
+    if let Some((_, stop)) = db.running.lock().await.take() {
+        let _ = stop.send(());
+    }
     let mut client = db.client.lock().await;
     match &mut *client {
         Client::MySql(_) => {
@@ -344,12 +376,38 @@ pub async fn db_close(state: tauri::State<'_, DbState>, session_id: String) -> R
     Ok(())
 }
 
+#[tauri::command]
+pub async fn db_cancel(state: tauri::State<'_, DbState>, session_id: String, query_id: String) -> Result<(), SshError> {
+    let db = db_of(&state, &session_id).await?;
+    let mut running = db.running.lock().await;
+    if running.as_ref().is_some_and(|(id, _)| *id == query_id) {
+        if let Some((_, stop)) = running.take() {
+            let _ = stop.send(());
+        }
+    }
+    Ok(())
+}
+
+// 在原连接解锁前发取消请求，避免取消下一条查询。
+async fn stop_query(client: &Client) -> bool {
+    use mysql_async::prelude::Queryable;
+    match client {
+        Client::Pg(pg, _) => pg.cancel_token().cancel_query(tokio_postgres::NoTls).await.is_ok(),
+        Client::MySql(conn) => {
+            let Ok(mut control) = mysql_async::Conn::new(conn.opts().clone()).await else { return false };
+            control.query_drop(format!("KILL QUERY {}", conn.id())).await.is_ok()
+        }
+        Client::Redis(_) => false,
+    }
+}
+
 /// 跑一条 SQL。结果最多 limit 行（默认 500，上限 5000）
 #[tauri::command]
 pub async fn db_query(
     state: tauri::State<'_, DbState>,
     session_id: String,
     sql: String,
+    query_id: String,
     limit: Option<u32>,
 ) -> Result<DbResult, SshError> {
     let db = db_of(&state, &session_id).await?;
@@ -358,17 +416,44 @@ pub async fn db_query(
         return Err(SshError::plain("SQL 是空的"));
     }
     let limit = limit_of(limit);
-    let mut client = db.client.lock().await;
-    let work = async {
-        match &mut *client {
-            Client::MySql(conn) => run_mysql(conn, sql, limit).await,
-            Client::Pg(pg, _) => run_pg(pg, sql, limit).await,
-            Client::Redis(_) => Err(SshError::plain("Redis 连接不跑 SQL，用命令行那一栏")),
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    {
+        let mut active = db.running.lock().await;
+        if active.is_some() {
+            return Err(SshError::plain("上一条查询还没有结束"));
+        }
+        *active = Some((query_id, stop));
+    }
+    let mut client = tokio::select! {
+        biased;
+        _=&mut stopped=>return Err(SshError::plain("已取消排队中的查询")),
+        held=db.client.lock()=>held
+    };
+    let result = {
+        let work = async {
+            match &mut *client {
+                Client::MySql(conn) => run_mysql(conn, sql, limit).await,
+                Client::Pg(pg, _) => run_pg(pg, sql, limit).await,
+                Client::Redis(_) => Err(SshError::plain("Redis 连接不跑 SQL")),
+            }
+        };
+        tokio::select! {
+            result=work=>Ok(result),
+            _=stopped=>Err("已请求停止"),
+            _=tokio::time::sleep(QUERY_LIMIT)=>Err("执行超时"),
         }
     };
-    tokio::time::timeout(QUERY_LIMIT, work)
-        .await
-        .map_err(|_| SshError::plain("这条查询跑太久，放弃了（超过 120 秒）"))?
+    db.running.lock().await.take();
+    match result {
+        Ok(done) => done,
+        Err(reason) => {
+            let sent = tokio::time::timeout(Duration::from_secs(5), stop_query(&client)).await.unwrap_or(false);
+            Err(SshError::plain(&format!(
+                "{reason}，{}。已完成的写入不会自动回滚",
+                if sent { "已发送取消请求" } else { "未确认服务端停止，请检查数据库会话" }
+            )))
+        }
+    }
 }
 
 /// 库 → 表 的树。MySQL 列所有库（系统库除外），PG 列当前库的所有 schema
@@ -422,12 +507,22 @@ fn build_schema(listing: DbResult, current: Option<String>) -> DbSchema {
     let mut schemas: Vec<SchemaNode> = Vec::new();
     for row in listing.rows {
         let mut it = row.into_iter();
-        let (Some(Some(schema)), Some(Some(table)), kind) = (it.next(), it.next(), it.next().flatten()) else { continue };
-        let kind = if kind.as_deref().map(|k| k.to_ascii_uppercase().contains("VIEW")).unwrap_or(false) { "view" } else { "table" };
+        let (Some(Some(schema)), Some(Some(table)), kind) = (it.next(), it.next(), it.next().flatten()) else {
+            continue;
+        };
+        let kind = if kind.as_deref().map(|k| k.to_ascii_uppercase().contains("VIEW")).unwrap_or(false) {
+            "view"
+        } else {
+            "table"
+        };
         let node = match schemas.iter_mut().find(|s| s.name == schema) {
             Some(node) => node,
             None => {
-                schemas.push(SchemaNode { current: current.as_deref() == Some(schema.as_str()), name: schema, tables: Vec::new() });
+                schemas.push(SchemaNode {
+                    current: current.as_deref() == Some(schema.as_str()),
+                    name: schema,
+                    tables: Vec::new(),
+                });
                 schemas.last_mut().unwrap()
             }
         };
@@ -452,12 +547,7 @@ fn redis_json(value: redis::Value) -> serde_json::Value {
         SimpleString(text) => J::String(text),
         Okay => J::String("OK".into()),
         Array(items) | Set(items) => J::Array(items.into_iter().map(redis_json).collect()),
-        Map(pairs) => J::Array(
-            pairs
-                .into_iter()
-                .flat_map(|(k, v)| [redis_json(k), redis_json(v)])
-                .collect(),
-        ),
+        Map(pairs) => J::Array(pairs.into_iter().flat_map(|(k, v)| [redis_json(k), redis_json(v)]).collect()),
         Double(f) => serde_json::Number::from_f64(f).map(J::Number).unwrap_or(J::Null),
         Boolean(b) => J::Bool(b),
         VerbatimString { text, .. } => J::String(text),
@@ -579,41 +669,87 @@ const PEEK_LIMIT: usize = 200;
 
 /// 看一个 key 的内容，按类型取；大集合只取前 200 项
 #[tauri::command]
-pub async fn redis_peek(state: tauri::State<'_, DbState>, session_id: String, key: String) -> Result<RedisPeek, SshError> {
+pub async fn redis_peek(
+    state: tauri::State<'_, DbState>,
+    session_id: String,
+    key: String,
+) -> Result<RedisPeek, SshError> {
     let db = redis_of(&state, &session_id).await?;
     let mut client = db.client.lock().await;
     let Client::Redis(conn) = &mut *client else { unreachable!() };
-    let kind: String = redis::cmd("TYPE").arg(&key).query_async(conn).await.map_err(|e| SshError::new("读不到这个 key", e))?;
+    let kind: String =
+        redis::cmd("TYPE").arg(&key).query_async(conn).await.map_err(|e| SshError::new("读不到这个 key", e))?;
     let ttl: i64 = redis::cmd("TTL").arg(&key).query_async(conn).await.unwrap_or(-1);
     let (len, value, truncated): (u64, redis::Value, bool) = match kind.as_str() {
         "string" => {
             let len: u64 = redis::cmd("STRLEN").arg(&key).query_async(conn).await.unwrap_or(0);
-            let value: redis::Value = redis::cmd("GETRANGE").arg(&key).arg(0).arg(64 * 1024).query_async(conn).await.map_err(|e| SshError::new("GET 出错", e))?;
+            let value: redis::Value = redis::cmd("GETRANGE")
+                .arg(&key)
+                .arg(0)
+                .arg(64 * 1024)
+                .query_async(conn)
+                .await
+                .map_err(|e| SshError::new("GET 出错", e))?;
             (len, value, len > 64 * 1024 + 1)
         }
         "hash" => {
             let len: u64 = redis::cmd("HLEN").arg(&key).query_async(conn).await.unwrap_or(0);
-            let (_, items): (u64, redis::Value) = redis::cmd("HSCAN").arg(&key).arg(0).arg("COUNT").arg(PEEK_LIMIT).query_async(conn).await.map_err(|e| SshError::new("HSCAN 出错", e))?;
+            let (_, items): (u64, redis::Value) = redis::cmd("HSCAN")
+                .arg(&key)
+                .arg(0)
+                .arg("COUNT")
+                .arg(PEEK_LIMIT)
+                .query_async(conn)
+                .await
+                .map_err(|e| SshError::new("HSCAN 出错", e))?;
             (len, items, len as usize > PEEK_LIMIT)
         }
         "list" => {
             let len: u64 = redis::cmd("LLEN").arg(&key).query_async(conn).await.unwrap_or(0);
-            let items: redis::Value = redis::cmd("LRANGE").arg(&key).arg(0).arg(PEEK_LIMIT as i64 - 1).query_async(conn).await.map_err(|e| SshError::new("LRANGE 出错", e))?;
+            let items: redis::Value = redis::cmd("LRANGE")
+                .arg(&key)
+                .arg(0)
+                .arg(PEEK_LIMIT as i64 - 1)
+                .query_async(conn)
+                .await
+                .map_err(|e| SshError::new("LRANGE 出错", e))?;
             (len, items, len as usize > PEEK_LIMIT)
         }
         "set" => {
             let len: u64 = redis::cmd("SCARD").arg(&key).query_async(conn).await.unwrap_or(0);
-            let (_, items): (u64, redis::Value) = redis::cmd("SSCAN").arg(&key).arg(0).arg("COUNT").arg(PEEK_LIMIT).query_async(conn).await.map_err(|e| SshError::new("SSCAN 出错", e))?;
+            let (_, items): (u64, redis::Value) = redis::cmd("SSCAN")
+                .arg(&key)
+                .arg(0)
+                .arg("COUNT")
+                .arg(PEEK_LIMIT)
+                .query_async(conn)
+                .await
+                .map_err(|e| SshError::new("SSCAN 出错", e))?;
             (len, items, len as usize > PEEK_LIMIT)
         }
         "zset" => {
             let len: u64 = redis::cmd("ZCARD").arg(&key).query_async(conn).await.unwrap_or(0);
-            let items: redis::Value = redis::cmd("ZRANGE").arg(&key).arg(0).arg(PEEK_LIMIT as i64 - 1).arg("WITHSCORES").query_async(conn).await.map_err(|e| SshError::new("ZRANGE 出错", e))?;
+            let items: redis::Value = redis::cmd("ZRANGE")
+                .arg(&key)
+                .arg(0)
+                .arg(PEEK_LIMIT as i64 - 1)
+                .arg("WITHSCORES")
+                .query_async(conn)
+                .await
+                .map_err(|e| SshError::new("ZRANGE 出错", e))?;
             (len, items, len as usize > PEEK_LIMIT)
         }
         "stream" => {
             let len: u64 = redis::cmd("XLEN").arg(&key).query_async(conn).await.unwrap_or(0);
-            let items: redis::Value = redis::cmd("XRANGE").arg(&key).arg("-").arg("+").arg("COUNT").arg(50).query_async(conn).await.map_err(|e| SshError::new("XRANGE 出错", e))?;
+            let items: redis::Value = redis::cmd("XRANGE")
+                .arg(&key)
+                .arg("-")
+                .arg("+")
+                .arg("COUNT")
+                .arg(50)
+                .query_async(conn)
+                .await
+                .map_err(|e| SshError::new("XRANGE 出错", e))?;
             (len, items, len > 50)
         }
         "none" => return Err(SshError::plain("这个 key 不存在了")),
@@ -670,4 +806,13 @@ mod tests {
             serde_json::json!([1, "x"])
         );
     }
+}
+
+#[test]
+fn result_memory_budget_counts_nulls_and_cell_bytes() {
+    let mut rows = vec![];
+    let mut remaining = 50;
+    assert!(append_row(&mut rows, vec![Some("ok".into()), None], &mut remaining));
+    assert!(!append_row(&mut rows, vec![None], &mut remaining));
+    assert_eq!(rows.len(), 1);
 }

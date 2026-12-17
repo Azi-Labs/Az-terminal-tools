@@ -1,7 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import {
-  IconDatabase, IconGauge, IconLink, IconPie, IconPlug, IconPulse, IconRefresh, IconTerminal, IconTrash, IconX,
+  IconDatabase,
+  IconGauge,
+  IconLink,
+  IconPie,
+  IconPlug,
+  IconPulse,
+  IconRefresh,
+  IconTerminal,
+  IconTrash,
+  IconX,
 } from "../components/icons";
 import { fmtRate, fmtSize, fmtUptime } from "../format";
 
@@ -17,13 +26,32 @@ interface Probe {
   cores: number;
 }
 
-interface Cpu { name: string; total: number; idle: number }
-interface Mem {
-  total: number; free: number; available: number;
-  buffers: number; cached: number; swapTotal: number; swapFree: number;
+interface Cpu {
+  name: string;
+  total: number;
+  idle: number;
 }
-interface Nic { name: string; rx: number; tx: number }
-interface Disk { source: string; mount: string; total: number; used: number; avail: number }
+interface Mem {
+  total: number;
+  free: number;
+  available: number;
+  buffers: number;
+  cached: number;
+  swapTotal: number;
+  swapFree: number;
+}
+interface Nic {
+  name: string;
+  rx: number;
+  tx: number;
+}
+interface Disk {
+  source: string;
+  mount: string;
+  total: number;
+  used: number;
+  avail: number;
+}
 
 interface Sample {
   uptime: number;
@@ -36,27 +64,81 @@ interface Sample {
 }
 
 interface Proc {
-  pid: number; ppid: number; user: string;
-  cpu: number; mem: number; rss: number;
-  state: string; command: string;
+  pid: number;
+  ppid: number;
+  user: string;
+  cpu: number;
+  mem: number;
+  rss: number;
+  state: string;
+  command: string;
 }
 
-interface Port { proto: string; addr: string; port: number; process: string; pid: number }
-interface Ports { rows: Port[]; tool: string; blind: boolean }
-interface Service { unit: string; load: string; active: string; sub: string; description: string }
+interface Port {
+  proto: string;
+  addr: string;
+  port: number;
+  process: string;
+  pid: number;
+}
+interface Ports {
+  rows: Port[];
+  tool: string;
+  blind: boolean;
+}
+interface Service {
+  unit: string;
+  load: string;
+  active: string;
+  sub: string;
+  description: string;
+}
 
-interface Container { id: string; name: string; image: string; state: string; status: string; ports: string }
+interface Container {
+  id: string;
+  name: string;
+  image: string;
+  state: string;
+  status: string;
+  ports: string;
+}
 
-interface DuEntry { name: string; path: string; size: number }
-interface DuListing { path: string; parent: string | null; total: number; entries: DuEntry[]; skipped: number }
+interface DuEntry {
+  name: string;
+  path: string;
+  size: number;
+}
+interface DuListing {
+  path: string;
+  parent: string | null;
+  total: number;
+  entries: DuEntry[];
+  skipped: number;
+}
 
 /** 一次采样连同它落地的时刻 —— 算占用率和速率都得靠两次之间的时间差 */
-interface Shot { at: number; sample: Sample }
+interface Shot {
+  at: number;
+  sample: Sample;
+}
 
 /** 留几轮历史画曲线。2 秒一轮的话，60 轮正好是两分钟 */
-const KEEP = 60;
+const KEEP = 122;
+const ranges = [
+  [2, "2 分钟"],
+  [60, "1 小时"],
+  [1440, "24 小时"],
+] as const;
+// 每个时间档最多保留约 120 个实际采样点。未采样的时间不补零。
+function record(prev: Shot[], shot: Shot, minutes: number) {
+  const step = minutes * 500;
+  const kept = prev.filter((s) => s.at > shot.at - minutes * 60000);
+  if (kept.length && Math.floor(kept[kept.length - 1].at / step) === Math.floor(shot.at / step)) kept.pop();
+  return [...kept, shot].slice(-KEEP);
+}
 
 interface StatsPanelProps {
+  compact?: boolean;
   /** 连着的会话 id；没连上就只摆个空面板 */
   sessionId: string | null;
   /** 这一页正显示着才轮询 —— 切走了就别再占着服务器 */
@@ -93,9 +175,7 @@ function Spark({ points, max }: { points: number[]; max: number }) {
   if (points.length < 2) return <div className="spark-empty" />;
   const top = Math.max(max, 1);
   const step = 100 / (points.length - 1);
-  const path = points
-    .map((value, i) => `${(i * step).toFixed(2)},${(28 - Math.min(value / top, 1) * 27).toFixed(2)}`)
-    .join(" ");
+  const path = points.map((value, i) => `${(i * step).toFixed(2)},${(28 - Math.min(value / top, 1) * 27).toFixed(2)}`).join(" ");
   return (
     <svg className="spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden>
       <polyline points={`0,28 ${path} 100,28`} className="spark-fill" />
@@ -119,11 +199,14 @@ function Bar({ pct, label }: { pct: number; label?: string }) {
  * 全部靠读 `/proc` 和 `df` / `ps` / `du`，服务器上不用装任何东西。
  * 采集走的是终端那条 SSH 连接上另开的子通道，不二次认证、也不占用交互 shell。
  */
-export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTerminal }: StatsPanelProps) {
+export function StatsPanel({ compact, sessionId, active, onActivity, onForward, onRunInTerminal }: StatsPanelProps) {
   const [tab, setTab] = useState<Tab>("overview");
   const [probe, setProbe] = useState<Probe | null>(null);
   const [err, setErr] = useState<string | null>(null);
-  const [history, setHistory] = useState<Shot[]>([]);
+  const [range, selectRange] = useState(0);
+  const [series, setSeries] = useState<Shot[][]>([[], [], []]);
+  const [samples, setSamples] = useState<Shot[]>([]);
+  const history = series[range];
   /** 几秒一轮；用户嫌费流量可以拉长 */
   const [period, setPeriod] = useState(2);
 
@@ -134,7 +217,8 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
   // 不然重连后头一屏会拿旧计数器减新计数器，画出一根假尖峰
   useEffect(() => {
     setProbe(null);
-    setHistory([]);
+    setSeries([[], [], []]);
+    setSamples([]);
     setErr(null);
   }, [sessionId]);
 
@@ -143,9 +227,18 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
     if (!sessionId || !active || probe) return;
     let dead = false;
     invoke<Probe>("stats_probe", { sessionId })
-      .then((one) => { if (!dead) { setProbe(one); setErr(null); } })
-      .catch((e) => { if (!dead) setErr(errText(e)); });
-    return () => { dead = true; };
+      .then((one) => {
+        if (!dead) {
+          setProbe(one);
+          setErr(null);
+        }
+      })
+      .catch((e) => {
+        if (!dead) setErr(errText(e));
+      });
+    return () => {
+      dead = true;
+    };
   }, [sessionId, active, probe]);
 
   // 轮询。用自续的 setTimeout 而不是 setInterval：服务器慢的时候
@@ -159,18 +252,23 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
         const sample = await invoke<Sample>("stats_sample", { sessionId });
         if (dead) return;
         setErr(null);
-        setHistory((old) => [...old, { at: Date.now(), sample }].slice(-KEEP));
+        const shot = { at: Date.now(), sample };
+        setSamples((old) => [...old.slice(-1), shot]);
+        setSeries((old) => ranges.map(([minutes], i) => record(old[i], shot, minutes)));
       } catch (e) {
         if (!dead) setErr(errText(e));
       }
       if (!dead) timer = window.setTimeout(tick, period * 1000);
     };
     void tick();
-    return () => { dead = true; if (timer) window.clearTimeout(timer); };
+    return () => {
+      dead = true;
+      if (timer) window.clearTimeout(timer);
+    };
   }, [sessionId, active, probe?.supported, period]);
 
-  const latest = history.length > 0 ? history[history.length - 1] : null;
-  const previous = history.length > 1 ? history[history.length - 2] : null;
+  const latest = samples[samples.length - 1] ?? null;
+  const previous = samples.length > 1 && samples[1].at - samples[0].at < period * 3000 ? samples[0] : null;
 
   /** CPU 占用：两次采样之间，非 idle 的时间占了多大比例 */
   const cpuPct = useMemo(() => {
@@ -228,7 +326,10 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
     const out: number[] = [];
     for (let i = 1; i < history.length; i += 1) {
       const seconds = (history[i].at - history[i - 1].at) / 1000;
-      if (seconds <= 0) { out.push(0); continue; }
+      if (seconds <= 0) {
+        out.push(0);
+        continue;
+      }
       let moved = 0;
       for (const now of history[i].sample.nics) {
         const before = history[i - 1].sample.nics.find((one) => one.name === now.name);
@@ -241,11 +342,50 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
   }, [history]);
 
   const memSeries = useMemo(
-    () => history.map(({ sample }) =>
-      sample.mem.total > 0 ? ((sample.mem.total - sample.mem.available) / sample.mem.total) * 100 : 0),
+    () =>
+      history.map(({ sample }) => (sample.mem.total > 0 ? ((sample.mem.total - sample.mem.available) / sample.mem.total) * 100 : 0)),
     [history],
   );
 
+  if (compact) {
+    const disk = latest?.sample.disks.find((d) => d.mount === "/") || latest?.sample.disks[0];
+    const bars: [string, number | undefined | null, number[]][] = [
+      ["CPU", cpuPct, cpuSeries],
+      ["内存", memSeries[memSeries.length - 1], memSeries],
+      ["磁盘", disk?.total ? (disk.used * 100) / disk.total : undefined, []],
+    ];
+    return (
+      <section className="inspect-status">
+        {err ? (
+          <p>{err}</p>
+        ) : probe?.supported === false ? (
+          <p>当前系统不支持监控</p>
+        ) : !latest ? (
+          <p>正在采集主机状态…</p>
+        ) : (
+          <>
+            <b>{probe?.hostname}</b>
+            <small>
+              {probe?.prettyName} · {probe?.cores} 核
+            </small>
+            {bars.map(([label, value, series]) => (
+              <div key={label}>
+                <strong>
+                  {label}
+                  <span>{value == null ? "采样中" : value.toFixed(1) + "%"}</span>
+                </strong>
+                {series.length > 1 ? <Spark points={series} max={100} /> : <progress value={value || 0} max={100} />}
+              </div>
+            ))}
+            <strong>网络</strong>
+            <small>
+              ↑ {fmtSize(net.tx)}/s　↓ {fmtSize(net.rx)}/s
+            </small>
+          </>
+        )}
+      </section>
+    );
+  }
   if (!sessionId) {
     return (
       <div className="page st-page">
@@ -263,8 +403,7 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
           <div className="st-blank">
             <b>这台是 {probe.os || "未知系统"}，状态面板还看不了它</b>
             <p>
-              面板靠读 <code>/proc</code> 取数，只有 Linux 有。
-              硬凑别的系统的接口能画出图来，但那些数是半真半假的，不如不画。
+              面板靠读 <code>/proc</code> 取数，只有 Linux 有。 硬凑别的系统的接口能画出图来，但那些数是半真半假的，不如不画。
             </p>
           </div>
         </div>
@@ -279,24 +418,31 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
   return (
     <div className="page st-page" onMouseDown={() => beat.current?.()}>
       <div className="st-head">
+        <b>监控中心</b>
         <div className="seg mini">
           <button type="button" className={tab === "overview" ? "on" : ""} onClick={() => setTab("overview")}>
-            <IconGauge size={13} />概览
+            <IconGauge size={13} />
+            概览
           </button>
           <button type="button" className={tab === "proc" ? "on" : ""} onClick={() => setTab("proc")}>
-            <IconPulse size={13} />进程
+            <IconPulse size={13} />
+            进程
           </button>
           <button type="button" className={tab === "ports" ? "on" : ""} onClick={() => setTab("ports")}>
-            <IconPlug size={13} />端口与服务
+            <IconPlug size={13} />
+            端口与服务
           </button>
           <button type="button" className={tab === "docker" ? "on" : ""} onClick={() => setTab("docker")}>
-            <IconDatabase size={13} />容器
+            <IconDatabase size={13} />
+            容器
           </button>
           <button type="button" className={tab === "net" ? "on" : ""} onClick={() => setTab("net")}>
-            <IconLink size={13} />网络
+            <IconLink size={13} />
+            网络
           </button>
           <button type="button" className={tab === "disk" ? "on" : ""} onClick={() => setTab("disk")}>
-            <IconPie size={13} />磁盘占用
+            <IconPie size={13} />
+            磁盘占用
           </button>
         </div>
 
@@ -328,11 +474,25 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
       {err && <p className="st-err">{err}</p>}
 
       <div className="page-body st-body">
-        {tab === "overview" && (
-          !latest ? (
+        {tab === "overview" &&
+          (!latest ? (
             <p className="page-hint">正在取第一轮数据……</p>
           ) : (
             <>
+              <div className="metric-range">
+                <div className="seg mini">
+                  {ranges.map(([, label], index) => (
+                    <button key={label} className={index === range ? "on" : ""} onClick={() => selectRange(index)}>
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <small>仅含会话内可见期间的采样 · {history.length} 个点</small>
+                <span className="foot-spacer" />
+                <button className="studio-link" onClick={() => setTab("proc")}>
+                  查看进程 →
+                </button>
+              </div>
               <div className="st-tiles">
                 <section className="st-tile">
                   <header>
@@ -342,9 +502,7 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
                   </header>
                   <Spark points={cpuSeries} max={100} />
                   <footer>
-                    <span title="1 / 5 / 15 分钟平均负载">
-                      负载 {latest.sample.load.map((one) => one.toFixed(2)).join(" / ")}
-                    </span>
+                    <span title="1 / 5 / 15 分钟平均负载">负载 {latest.sample.load.map((one) => one.toFixed(2)).join(" / ")}</span>
                     {probe && probe.cores > 0 && <small>{probe.cores} 核</small>}
                   </footer>
                   {cores.length > 1 && (
@@ -366,11 +524,7 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
                     {/* 用「总量 − available」而不是 used：缓存也算「free」那套，
                         Linux 上会吓人一跳，available 才是真正还能拿去用的 */}
                     <span>{mem ? `${kib(mem.total - mem.available)} / ${kib(mem.total)}` : "—"}</span>
-                    {mem && mem.swapTotal > 0 && (
-                      <small className={swapPct > 50 ? "warn" : ""}>
-                        交换区 {swapPct.toFixed(0)}%
-                      </small>
-                    )}
+                    {mem && mem.swapTotal > 0 && <small className={swapPct > 50 ? "warn" : ""}>交换区 {swapPct.toFixed(0)}%</small>}
                   </footer>
                 </section>
 
@@ -381,22 +535,46 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
                   </header>
                   <Spark points={netSeries} max={Math.max(...netSeries, 1024)} />
                   <footer>
-                    <span>↓ {fmtRate(net.rx)}　↑ {fmtRate(net.tx)}</span>
+                    <span>
+                      ↓ {fmtRate(net.rx)}　↑ {fmtRate(net.tx)}
+                    </span>
                     <small>{latest.sample.nics.length} 个网卡</small>
                   </footer>
                 </section>
 
                 <section className="st-tile st-tile-plain">
-                  <header><b>这台机器</b></header>
+                  <header>
+                    <b>这台机器</b>
+                  </header>
                   <dl className="st-facts">
-                    <dt>已运行</dt><dd>{fmtUptime(latest.sample.uptime)}</dd>
-                    <dt>登录会话</dt><dd>{latest.sample.sessions}</dd>
-                    {probe?.kernel && (<><dt>内核</dt><dd title={probe.kernel}>{probe.kernel}</dd></>)}
-                    {probe?.cpuModel && (<><dt>处理器</dt><dd title={probe.cpuModel}>{probe.cpuModel}</dd></>)}
+                    <dt>已运行</dt>
+                    <dd>{fmtUptime(latest.sample.uptime)}</dd>
+                    <dt>登录会话</dt>
+                    <dd>{latest.sample.sessions}</dd>
+                    {probe?.kernel && (
+                      <>
+                        <dt>内核</dt>
+                        <dd title={probe.kernel}>{probe.kernel}</dd>
+                      </>
+                    )}
+                    {probe?.cpuModel && (
+                      <>
+                        <dt>处理器</dt>
+                        <dd title={probe.cpuModel}>{probe.cpuModel}</dd>
+                      </>
+                    )}
                   </dl>
                 </section>
               </div>
 
+              {!!latest.sample.disks.some((d) => d.total && d.used / d.total >= 0.9) && (
+                <p className="st-err">
+                  磁盘使用率达到 90%　
+                  <button className="studio-link" onClick={() => setTab("disk")}>
+                    查看目录占用
+                  </button>
+                </p>
+              )}
               <section className="page-card st-card">
                 <h3>磁盘</h3>
                 {latest.sample.disks.length === 0 ? (
@@ -412,16 +590,21 @@ export function StatsPanel({ sessionId, active, onActivity, onForward, onRunInTe
                             <span className={level(pct)}>{pct.toFixed(0)}%</span>
                           </div>
                           <Bar pct={pct} label={`${one.mount} 用了 ${pct.toFixed(0)}%`} />
-                          <small>{kib(one.used)} / {kib(one.total)}　剩 {kib(one.avail)}</small>
+                          <small>
+                            {kib(one.used)} / {kib(one.total)}　剩 {kib(one.avail)}
+                          </small>
                         </div>
                       );
                     })}
                   </div>
                 )}
               </section>
+              <section className="page-card st-card">
+                <h3>进程</h3>
+                <ProcTab active={active} sessionId={sessionId} />
+              </section>
             </>
-          )
-        )}
+          ))}
 
         {tab === "proc" && <ProcTab sessionId={sessionId} active={active} />}
         {tab === "ports" && <PortsTab sessionId={sessionId} onForward={onForward} />}
@@ -468,16 +651,18 @@ function ProcTab({ sessionId, active }: { sessionId: string; active: boolean }) 
       if (!dead && auto) timer = window.setTimeout(tick, 5000);
     };
     void tick();
-    return () => { dead = true; if (timer) window.clearTimeout(timer); };
+    return () => {
+      dead = true;
+      if (timer) window.clearTimeout(timer);
+    };
   }, [active, auto, load]);
 
   const shown = useMemo(() => {
     const needle = q.trim().toLowerCase();
     const list = needle
-      ? rows.filter((one) =>
-          one.command.toLowerCase().includes(needle) ||
-          one.user.toLowerCase().includes(needle) ||
-          String(one.pid) === needle)
+      ? rows.filter(
+          (one) => one.command.toLowerCase().includes(needle) || one.user.toLowerCase().includes(needle) || String(one.pid) === needle,
+        )
       : rows;
     return [...list].sort((a, b) => (sort === "cpu" ? b.cpu - a.cpu : b.rss - a.rss)).slice(0, 200);
   }, [rows, q, sort]);
@@ -493,17 +678,24 @@ function ProcTab({ sessionId, active }: { sessionId: string; active: boolean }) 
           onChange={(e) => setQ(e.target.value)}
         />
         <div className="seg mini">
-          <button type="button" className={sort === "cpu" ? "on" : ""} onClick={() => setSort("cpu")}>按 CPU</button>
-          <button type="button" className={sort === "mem" ? "on" : ""} onClick={() => setSort("mem")}>按内存</button>
+          <button type="button" className={sort === "cpu" ? "on" : ""} onClick={() => setSort("cpu")}>
+            按 CPU
+          </button>
+          <button type="button" className={sort === "mem" ? "on" : ""} onClick={() => setSort("mem")}>
+            按内存
+          </button>
         </div>
         <label className="check-row" title="每 5 秒重新取一次">
           <input type="checkbox" checked={auto} onChange={(e) => setAuto(e.target.checked)} />
           自动刷新
         </label>
         <button className="btn-ghost sm" type="button" disabled={busy} onClick={() => void load()}>
-          <IconRefresh size={13} />{busy ? "取数中" : "刷新"}
+          <IconRefresh size={13} />
+          {busy ? "取数中" : "刷新"}
         </button>
-        <span className="st-count">{shown.length} / {rows.length}</span>
+        <span className="st-count">
+          {shown.length} / {rows.length}
+        </span>
       </div>
 
       {err && <p className="st-err">{err}</p>}
@@ -530,15 +722,16 @@ function ProcTab({ sessionId, active }: { sessionId: string; active: boolean }) 
                 <td className={`num ${level(one.cpu)}`}>{one.cpu.toFixed(1)}</td>
                 <td className="num">{one.mem.toFixed(1)}</td>
                 <td className="num">{kib(one.rss)}</td>
-                <td><code className="st-state" title={one.state}>{one.state}</code></td>
-                <td className="st-cmd" title={one.command}>{one.command}</td>
                 <td>
-                  <button
-                    className="icon-btn sm"
-                    type="button"
-                    title="结束这个进程"
-                    onClick={() => setKilling(one)}
-                  >
+                  <code className="st-state" title={one.state}>
+                    {one.state}
+                  </code>
+                </td>
+                <td className="st-cmd" title={one.command}>
+                  {one.command}
+                </td>
+                <td>
+                  <button className="icon-btn sm" type="button" title="结束这个进程" onClick={() => setKilling(one)}>
                     <IconTrash size={13} />
                   </button>
                 </td>
@@ -550,8 +743,7 @@ function ProcTab({ sessionId, active }: { sessionId: string; active: boolean }) 
       </div>
 
       <p className="st-note">
-        CPU 那一列是 <code>ps</code> 给的、进程活到现在的<b>平均</b>占用，
-        不是这一瞬间的 —— 跟 <code>top</code> 对不上属于正常。
+        CPU 那一列是 <code>ps</code> 给的、进程活到现在的<b>平均</b>占用， 不是这一瞬间的 —— 跟 <code>top</code> 对不上属于正常。
       </p>
 
       {killing && (
@@ -559,7 +751,10 @@ function ProcTab({ sessionId, active }: { sessionId: string; active: boolean }) 
           sessionId={sessionId}
           target={killing}
           onClose={() => setKilling(null)}
-          onDone={() => { setKilling(null); void load(); }}
+          onDone={() => {
+            setKilling(null);
+            void load();
+          }}
         />
       )}
     </>
@@ -574,8 +769,16 @@ const SIGNALS: { value: string; label: string; hint: string }[] = [
 ];
 
 function KillDialog({
-  sessionId, target, onClose, onDone,
-}: { sessionId: string; target: Proc; onClose: () => void; onDone: () => void }) {
+  sessionId,
+  target,
+  onClose,
+  onDone,
+}: {
+  sessionId: string;
+  target: Proc;
+  onClose: () => void;
+  onDone: () => void;
+}) {
   const [signal, setSignal] = useState("TERM");
   const [sudo, setSudo] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -598,34 +801,41 @@ function KillDialog({
       <div className="modal">
         <div className="modal-head">
           <h3>结束进程 {target.pid}</h3>
-          <button className="icon-btn sm" type="button" onClick={onClose} aria-label="关闭"><IconX size={15} /></button>
+          <button className="icon-btn sm" type="button" onClick={onClose} aria-label="关闭">
+            <IconX size={15} />
+          </button>
         </div>
         <div className="modal-body">
           <p className="dialog-msg st-kill-cmd">{target.command}</p>
-          <p className="dialog-msg dim">属主 {target.user}　常驻内存 {kib(target.rss)}</p>
+          <p className="dialog-msg dim">
+            属主 {target.user}　常驻内存 {kib(target.rss)}
+          </p>
 
           <label className="field">
             <span>发哪个信号</span>
             <select value={signal} onChange={(e) => setSignal(e.target.value)}>
-              {SIGNALS.map((one) => <option key={one.value} value={one.value}>{one.label}</option>)}
+              {SIGNALS.map((one) => (
+                <option key={one.value} value={one.value}>
+                  {one.label}
+                </option>
+              ))}
             </select>
             <em className="field-hint">{SIGNALS.find((one) => one.value === signal)?.hint}</em>
           </label>
 
           <label className="check-row" title="要求这台机器上配了免密 sudo">
-            <input type="checkbox" checked={sudo} onChange={(e) => setSudo(e.target.checked)} />
-            用 sudo 发
+            <input type="checkbox" checked={sudo} onChange={(e) => setSudo(e.target.checked)} />用 sudo 发
           </label>
           {sudo && (
-            <em className="field-hint">
-              只在配了免密 sudo 时管用。要输密码的机器上这里代劳不了，会直接告诉你去终端页手动做。
-            </em>
+            <em className="field-hint">只在配了免密 sudo 时管用。要输密码的机器上这里代劳不了，会直接告诉你去终端页手动做。</em>
           )}
 
           {err && <p className="st-err">{err}</p>}
         </div>
         <div className="modal-foot">
-          <button className="btn-ghost" type="button" onClick={onClose}>取消</button>
+          <button className="btn-ghost" type="button" onClick={onClose}>
+            取消
+          </button>
           <button className="btn-primary danger" type="button" disabled={busy} onClick={() => void go()}>
             {busy ? "发送中……" : `发 ${signal}`}
           </button>
@@ -641,7 +851,10 @@ function KillDialog({
 const facesOut = (addr: string) => addr === "0.0.0.0" || addr === "::" || addr === "*";
 
 const ACTION_LABEL: Record<string, string> = {
-  start: "启动", stop: "停止", restart: "重启", reload: "重载配置",
+  start: "启动",
+  stop: "停止",
+  restart: "重启",
+  reload: "重载配置",
 };
 
 /**
@@ -673,13 +886,25 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
       invoke<Ports>("stats_ports", { sessionId }),
       invoke<Service[]>("stats_services", { sessionId }),
     ]);
-    if (p.status === "fulfilled") { setPorts(p.value); setPortErr(null); } else { setPortErr(errText(p.reason)); }
-    if (s.status === "fulfilled") { setServices(s.value); setSvcErr(null); } else { setSvcErr(errText(s.reason)); }
+    if (p.status === "fulfilled") {
+      setPorts(p.value);
+      setPortErr(null);
+    } else {
+      setPortErr(errText(p.reason));
+    }
+    if (s.status === "fulfilled") {
+      setServices(s.value);
+      setSvcErr(null);
+    } else {
+      setSvcErr(errText(s.reason));
+    }
     setBusy(false);
   }, [sessionId]);
 
   // 端口和服务都是变化很慢的东西，没必要轮询，进来取一次、要看新的自己点刷新
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const shownSvc = useMemo(() => {
     const needle = q.trim().toLowerCase();
@@ -696,7 +921,8 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
     <>
       <div className="st-toolbar">
         <button className="btn-ghost sm" type="button" disabled={busy} onClick={() => void load()}>
-          <IconRefresh size={13} />{busy ? "取数中" : "刷新"}
+          <IconRefresh size={13} />
+          {busy ? "取数中" : "刷新"}
         </button>
         <span className="st-count">
           {ports ? `${ports.rows.length} 个监听口` : "—"}
@@ -708,11 +934,7 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
       <section className="page-card st-card">
         <h3>监听端口{ports?.tool && <em className="st-tool">来自 {ports.tool}</em>}</h3>
         {portErr && <p className="st-err">{portErr}</p>}
-        {ports?.blind && (
-          <p className="st-note">
-            一个进程名都没读到 —— 多半是没用 root 连。端口是真的，占着它的是谁看不到。
-          </p>
-        )}
+        {ports?.blind && <p className="st-note">一个进程名都没读到 —— 多半是没用 root 连。端口是真的，占着它的是谁看不到。</p>}
         {ports && ports.rows.length > 0 && (
           <div className="st-table-wrap short">
             <table className="st-table">
@@ -731,12 +953,18 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
                 {ports.rows.map((one) => (
                   <tr key={`${one.proto}-${one.addr}-${one.port}`}>
                     <td className="num">{one.port}</td>
-                    <td><code className="st-state">{one.proto}</code></td>
+                    <td>
+                      <code className="st-state">{one.proto}</code>
+                    </td>
                     <td className="st-mono">{one.addr}</td>
                     <td className="st-nowrap">
-                      {facesOut(one.addr)
-                        ? <span className="warn" title="任何能连到这台机器的人都能访问">对外</span>
-                        : <span className="dim">仅本机</span>}
+                      {facesOut(one.addr) ? (
+                        <span className="warn" title="任何能连到这台机器的人都能访问">
+                          对外
+                        </span>
+                      ) : (
+                        <span className="dim">仅本机</span>
+                      )}
                     </td>
                     {/* 这一列吃掉剩下的宽度：进程名长短最没准，别去挤地址和端口 */}
                     <td className="st-cmd">{one.process || "—"}</td>
@@ -779,7 +1007,9 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
                 <input type="checkbox" checked={onlyBad} onChange={(e) => setOnlyBad(e.target.checked)} />
                 只看没在跑的
               </label>
-              <span className="st-count">{shownSvc.length} / {services.length}</span>
+              <span className="st-count">
+                {shownSvc.length} / {services.length}
+              </span>
             </div>
 
             <div className="st-table-wrap">
@@ -795,22 +1025,19 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
                 <tbody>
                   {shownSvc.map((one) => (
                     <tr key={one.unit}>
-                      <td className="st-mono st-unit" title={one.unit}>{one.unit.replace(/\.service$/, "")}</td>
+                      <td className="st-mono st-unit" title={one.unit}>
+                        {one.unit.replace(/\.service$/, "")}
+                      </td>
                       <td className="st-nowrap">
-                        <span className={one.active === "failed" ? "hot" : one.active === "active" ? "" : "dim"}>
-                          {one.active}
-                        </span>
+                        <span className={one.active === "failed" ? "hot" : one.active === "active" ? "" : "dim"}>{one.active}</span>
                         <small className="st-sub"> · {one.sub}</small>
                       </td>
-                      <td className="st-cmd" title={one.description}>{one.description}</td>
+                      <td className="st-cmd" title={one.description}>
+                        {one.description}
+                      </td>
                       <td className="st-svc-acts">
                         {actionsFor(one.active).map((act) => (
-                          <button
-                            key={act}
-                            className="link-quiet"
-                            type="button"
-                            onClick={() => setActing({ svc: one, action: act })}
-                          >
+                          <button key={act} className="link-quiet" type="button" onClick={() => setActing({ svc: one, action: act })}>
                             {ACTION_LABEL[act]}
                           </button>
                         ))}
@@ -831,7 +1058,10 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
           svc={acting.svc}
           action={acting.action}
           onClose={() => setActing(null)}
-          onDone={() => { setActing(null); void load(); }}
+          onDone={() => {
+            setActing(null);
+            void load();
+          }}
         />
       )}
     </>
@@ -839,8 +1069,18 @@ function PortsTab({ sessionId, onForward }: { sessionId: string; onForward?: (re
 }
 
 function ServiceDialog({
-  sessionId, svc, action, onClose, onDone,
-}: { sessionId: string; svc: Service; action: string; onClose: () => void; onDone: () => void }) {
+  sessionId,
+  svc,
+  action,
+  onClose,
+  onDone,
+}: {
+  sessionId: string;
+  svc: Service;
+  action: string;
+  onClose: () => void;
+  onDone: () => void;
+}) {
   // systemctl 改状态基本都要 root，默认就把勾打上，省得人人都要点一下
   const [sudo, setSudo] = useState(true);
   const [busy, setBusy] = useState(false);
@@ -863,32 +1103,35 @@ function ServiceDialog({
     <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && onClose()}>
       <div className="modal">
         <div className="modal-head">
-          <h3>{label} {svc.unit.replace(/\.service$/, "")}</h3>
-          <button className="icon-btn sm" type="button" onClick={onClose} aria-label="关闭"><IconX size={15} /></button>
+          <h3>
+            {label} {svc.unit.replace(/\.service$/, "")}
+          </h3>
+          <button className="icon-btn sm" type="button" onClick={onClose} aria-label="关闭">
+            <IconX size={15} />
+          </button>
         </div>
         <div className="modal-body">
-          <p className="dialog-msg st-kill-cmd">systemctl {action} {svc.unit}</p>
+          <p className="dialog-msg st-kill-cmd">
+            systemctl {action} {svc.unit}
+          </p>
           <p className="dialog-msg dim">
             {svc.description || "（没有描述）"}　现在是 {svc.active} / {svc.sub}
           </p>
           {(action === "stop" || action === "restart") && (
-            <p className="dialog-msg warn">
-              这会真的动服务器上正在跑的东西 —— 确认这台是你想动的那台。
-            </p>
+            <p className="dialog-msg warn">这会真的动服务器上正在跑的东西 —— 确认这台是你想动的那台。</p>
           )}
 
           <label className="check-row" title="要求这台机器上配了免密 sudo">
-            <input type="checkbox" checked={sudo} onChange={(e) => setSudo(e.target.checked)} />
-            用 sudo 执行
+            <input type="checkbox" checked={sudo} onChange={(e) => setSudo(e.target.checked)} />用 sudo 执行
           </label>
-          <em className="field-hint">
-            只在配了免密 sudo 时管用。要输密码或者 polkit 拦着的机器上，这里会直接告诉你去终端页手动做。
-          </em>
+          <em className="field-hint">只在配了免密 sudo 时管用。要输密码或者 polkit 拦着的机器上，这里会直接告诉你去终端页手动做。</em>
 
           {err && <p className="st-err">{err}</p>}
         </div>
         <div className="modal-foot">
-          <button className="btn-ghost" type="button" onClick={onClose}>取消</button>
+          <button className="btn-ghost" type="button" onClick={onClose}>
+            取消
+          </button>
           <button
             className={action === "stop" || action === "restart" ? "btn-primary danger" : "btn-primary"}
             type="button"
@@ -926,12 +1169,14 @@ function NetTab({ sessionId }: { sessionId: string }) {
     setErr(null);
     setOut(null);
     try {
-      setOut(await invoke<string>("stats_net_probe", {
-        sessionId,
-        tool,
-        target: target.trim(),
-        port: tool === "port" ? Number(port) || 443 : null,
-      }));
+      setOut(
+        await invoke<string>("stats_net_probe", {
+          sessionId,
+          tool,
+          target: target.trim(),
+          port: tool === "port" ? Number(port) || 443 : null,
+        }),
+      );
     } catch (e) {
       setErr(errText(e));
     } finally {
@@ -980,14 +1225,17 @@ function NetTab({ sessionId }: { sessionId: string }) {
         <div className="st-blank">
           <b>从服务器那边看出去</b>
           <p>
-            意义不在于「有个图形界面」—— 在于这几条是<b>在这台服务器上跑的</b>。
-            你本机 ping 得通不代表它 ping 得通；内网域名多半也只有它解得出来。
-            排查「服务连不上下游」的时候，差的常常就是这一步。
+            意义不在于「有个图形界面」—— 在于这几条是<b>在这台服务器上跑的</b>。 你本机 ping 得通不代表它 ping
+            得通；内网域名多半也只有它解得出来。 排查「服务连不上下游」的时候，差的常常就是这一步。
           </p>
         </div>
       )}
 
-      {out !== null && <div className="st-logbox wide"><pre>{out}</pre></div>}
+      {out !== null && (
+        <div className="st-logbox wide">
+          <pre>{out}</pre>
+        </div>
+      )}
     </>
   );
 }
@@ -995,16 +1243,16 @@ function NetTab({ sessionId }: { sessionId: string }) {
 // ─────────────────────────── 容器 ───────────────────────────
 
 const DOCKER_LABEL: Record<string, string> = {
-  start: "启动", stop: "停止", restart: "重启", kill: "强杀",
+  start: "启动",
+  stop: "停止",
+  restart: "重启",
+  kill: "强杀",
 };
 
 /** 这个状态下摆哪几个按钮 —— 对着已经停了的容器点「停止」没有意义 */
-const dockerActionsFor = (state: string) =>
-  state === "running" ? ["restart", "stop", "kill"] : ["start"];
+const dockerActionsFor = (state: string) => (state === "running" ? ["restart", "stop", "kill"] : ["start"]);
 
-function DockerTab({
-  sessionId, onRunInTerminal,
-}: { sessionId: string; onRunInTerminal?: (command: string) => void }) {
+function DockerTab({ sessionId, onRunInTerminal }: { sessionId: string; onRunInTerminal?: (command: string) => void }) {
   const [rows, setRows] = useState<Container[] | null>(null);
   const [err, setErr] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -1027,7 +1275,9 @@ function DockerTab({
   }, [sessionId, sudo]);
 
   // 容器状态变得不算快，进来取一次就够，要看新的自己点刷新
-  useEffect(() => { void load(); }, [load]);
+  useEffect(() => {
+    void load();
+  }, [load]);
 
   const showLogs = async (one: Container) => {
     setBusy(true);
@@ -1060,13 +1310,17 @@ function DockerTab({
     <>
       <div className="st-toolbar">
         <button className="btn-ghost sm" type="button" disabled={busy} onClick={() => void load()}>
-          <IconRefresh size={13} />{busy ? "取数中" : "刷新"}
+          <IconRefresh size={13} />
+          {busy ? "取数中" : "刷新"}
         </button>
         <label className="check-row" title="这台机器上 docker 要 root 的话勾上（需要免密 sudo）">
-          <input type="checkbox" checked={sudo} onChange={(e) => setSudo(e.target.checked)} />
-          用 sudo
+          <input type="checkbox" checked={sudo} onChange={(e) => setSudo(e.target.checked)} />用 sudo
         </label>
-        {rows && <span className="st-count">{running} 个在跑 / 共 {rows.length} 个</span>}
+        {rows && (
+          <span className="st-count">
+            {running} 个在跑 / 共 {rows.length} 个
+          </span>
+        )}
       </div>
 
       {err && <p className="st-err">{err}</p>}
@@ -1074,7 +1328,9 @@ function DockerTab({
       {rows && rows.length === 0 && !busy && (
         <div className="st-blank">
           <b>这台机器上一个容器都没有</b>
-          <p>docker 是装着的、守护进程也在跑，只是 <code>docker ps -a</code> 是空的。</p>
+          <p>
+            docker 是装着的、守护进程也在跑，只是 <code>docker ps -a</code> 是空的。
+          </p>
         </div>
       )}
 
@@ -1093,27 +1349,30 @@ function DockerTab({
             <tbody>
               {rows.map((one) => (
                 <tr key={one.id}>
-                  <td className="st-mono st-unit" title={one.id}>{one.name}</td>
+                  <td className="st-mono st-unit" title={one.id}>
+                    {one.name}
+                  </td>
                   <td className="st-nowrap">
-                    <span className={one.state === "running" ? "" : one.state === "exited" ? "dim" : "warn"}>
-                      {one.state}
-                    </span>
+                    <span className={one.state === "running" ? "" : one.state === "exited" ? "dim" : "warn"}>{one.state}</span>
                     <small className="st-sub"> · {one.status}</small>
                   </td>
-                  <td className="st-cmd" title={one.image}>{one.image}</td>
+                  <td className="st-cmd" title={one.image}>
+                    {one.image}
+                  </td>
                   <td className="st-mono">{one.ports || "—"}</td>
                   <td className="st-svc-acts">
-                    <button className="link-quiet" type="button" onClick={() => void showLogs(one)}>日志</button>
+                    <button className="link-quiet" type="button" onClick={() => void showLogs(one)}>
+                      日志
+                    </button>
                     {one.state === "running" && onRunInTerminal && (
                       <button
                         className="link-quiet"
                         type="button"
                         title="把 docker exec 那条命令送进终端 —— 交互式的东西得在真终端里跑"
-                        onClick={() => onRunInTerminal(
-                          `${sudo ? "sudo " : ""}docker exec -it ${one.id.slice(0, 12)} sh`,
-                        )}
+                        onClick={() => onRunInTerminal(`${sudo ? "sudo " : ""}docker exec -it ${one.id.slice(0, 12)} sh`)}
                       >
-                        <IconTerminal size={12} />进去
+                        <IconTerminal size={12} />
+                        进去
                       </button>
                     )}
                     {dockerActionsFor(one.state).map((act) => (
@@ -1130,22 +1389,27 @@ function DockerTab({
       )}
 
       <p className="st-note">
-        「进去」是把 <code>docker exec -it … sh</code> 送进终端页执行的 ——
-        交互式的东西得在真终端里跑，这个面板的通道后面没有 PTY。
+        「进去」是把 <code>docker exec -it … sh</code> 送进终端页执行的 —— 交互式的东西得在真终端里跑，这个面板的通道后面没有 PTY。
       </p>
 
       {acting && (
         <div className="modal-backdrop" onMouseDown={(e) => e.target === e.currentTarget && setActing(null)}>
           <div className="modal">
             <div className="modal-head">
-              <h3>{DOCKER_LABEL[acting.action]} {acting.one.name}</h3>
-              <button className="icon-btn sm" type="button" onClick={() => setActing(null)} aria-label="关闭"><IconX size={15} /></button>
+              <h3>
+                {DOCKER_LABEL[acting.action]} {acting.one.name}
+              </h3>
+              <button className="icon-btn sm" type="button" onClick={() => setActing(null)} aria-label="关闭">
+                <IconX size={15} />
+              </button>
             </div>
             <div className="modal-body">
               <p className="dialog-msg st-kill-cmd">
                 {sudo ? "sudo " : ""}docker {acting.action} {acting.one.id.slice(0, 12)}
               </p>
-              <p className="dialog-msg dim">{acting.one.image}　现在是 {acting.one.status}</p>
+              <p className="dialog-msg dim">
+                {acting.one.image}　现在是 {acting.one.status}
+              </p>
               {(acting.action === "stop" || acting.action === "kill" || acting.action === "restart") && (
                 <p className="dialog-msg warn">这会真的动服务器上正在跑的东西 —— 确认这台是你想动的那台。</p>
               )}
@@ -1156,7 +1420,9 @@ function DockerTab({
               {err && <p className="dialog-msg warn">{err}</p>}
             </div>
             <div className="modal-foot">
-              <button className="btn-ghost" type="button" onClick={() => setActing(null)}>取消</button>
+              <button className="btn-ghost" type="button" onClick={() => setActing(null)}>
+                取消
+              </button>
               <button
                 className={acting.action === "start" ? "btn-primary" : "btn-primary danger"}
                 type="button"
@@ -1175,10 +1441,14 @@ function DockerTab({
           <div className="modal wide">
             <div className="modal-head">
               <h3>{logs.one.name} 的日志</h3>
-              <button className="icon-btn sm" type="button" onClick={() => setLogs(null)} aria-label="关闭"><IconX size={15} /></button>
+              <button className="icon-btn sm" type="button" onClick={() => setLogs(null)} aria-label="关闭">
+                <IconX size={15} />
+              </button>
             </div>
             <div className="modal-body">
-              <div className="st-logbox"><pre>{logs.text}</pre></div>
+              <div className="st-logbox">
+                <pre>{logs.text}</pre>
+              </div>
               <em className="field-hint">只取了最后 300 行。跑了几个月的容器日志几个 G 是常事，整个拖回来没意义。</em>
             </div>
           </div>
@@ -1198,25 +1468,26 @@ function DiskTab({ sessionId }: { sessionId: string }) {
 
   // du 是真会跑很久的（大盘上几十秒起步），所以不自动跑、也不轮询，
   // 每一次都得用户自己点 —— 别让人切过来就无意中给服务器上了个负载
-  const scan = useCallback(async (target: string) => {
-    setBusy(true);
-    setErr(null);
-    try {
-      const one = await invoke<DuListing>("stats_du", { sessionId, path: target });
-      setListing(one);
-      setPath(one.path);
-    } catch (e) {
-      setErr(errText(e));
-    } finally {
-      setBusy(false);
-    }
-  }, [sessionId]);
+  const scan = useCallback(
+    async (target: string) => {
+      setBusy(true);
+      setErr(null);
+      try {
+        const one = await invoke<DuListing>("stats_du", { sessionId, path: target });
+        setListing(one);
+        setPath(one.path);
+      } catch (e) {
+        setErr(errText(e));
+      } finally {
+        setBusy(false);
+      }
+    },
+    [sessionId],
+  );
 
   const biggest = listing && listing.entries.length > 0 ? listing.entries[0].size : 0;
   /** 子目录之和跟总量的差 —— 那部分是直接躺在这一层的文件 */
-  const loose = listing
-    ? Math.max(0, listing.total - listing.entries.reduce((sum, one) => sum + one.size, 0))
-    : 0;
+  const loose = listing ? Math.max(0, listing.total - listing.entries.reduce((sum, one) => sum + one.size, 0)) : 0;
 
   return (
     <>
@@ -1248,8 +1519,8 @@ function DiskTab({ sessionId }: { sessionId: string }) {
         <div className="st-blank">
           <b>看看是什么把盘吃满了</b>
           <p>
-            填一个目录（比如 <code>/var</code>）点「量一下」，它会列出各个子目录各占多少，点进去还能接着往下钻。
-            底下走的是 <code>du -x</code>：不跨文件系统，所以不会顺着 <code>/proc</code>、网络挂载爬出去。
+            填一个目录（比如 <code>/var</code>）点「量一下」，它会列出各个子目录各占多少，点进去还能接着往下钻。 底下走的是{" "}
+            <code>du -x</code>：不跨文件系统，所以不会顺着 <code>/proc</code>、网络挂载爬出去。
           </p>
           <p className="dim">大目录要跑一会儿，这也是它不自动跑、不轮询的原因。</p>
         </div>
@@ -1282,9 +1553,7 @@ function DiskTab({ sessionId }: { sessionId: string }) {
                   <i style={{ width: `${biggest > 0 ? (one.size / biggest) * 100 : 0}%` }} />
                 </span>
                 <span className="st-du-size">{kib(one.size)}</span>
-                <span className="st-du-pct">
-                  {listing.total > 0 ? `${((one.size / listing.total) * 100).toFixed(0)}%` : ""}
-                </span>
+                <span className="st-du-pct">{listing.total > 0 ? `${((one.size / listing.total) * 100).toFixed(0)}%` : ""}</span>
               </button>
             ))}
             {loose > 0 && (
@@ -1294,9 +1563,7 @@ function DiskTab({ sessionId }: { sessionId: string }) {
                   <i style={{ width: `${biggest > 0 ? Math.min(100, (loose / biggest) * 100) : 0}%` }} />
                 </span>
                 <span className="st-du-size">{kib(loose)}</span>
-                <span className="st-du-pct">
-                  {listing.total > 0 ? `${((loose / listing.total) * 100).toFixed(0)}%` : ""}
-                </span>
+                <span className="st-du-pct">{listing.total > 0 ? `${((loose / listing.total) * 100).toFixed(0)}%` : ""}</span>
               </div>
             )}
             {listing.entries.length === 0 && <p className="page-hint">这一层没有子目录。</p>}

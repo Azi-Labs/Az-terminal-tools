@@ -1,10 +1,11 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useState } from "react";
 import { IconTrash } from "../components/icons";
 import { fmtWhen } from "../format";
 import type { Note } from "../types";
 
 interface NoteViewProps {
   note: Note;
+  dirty: (value: boolean) => void;
   onChange: (note: Note) => void;
   onDelete: (note: Note) => void;
 }
@@ -13,49 +14,42 @@ interface NoteViewProps {
  * 备忘录编辑器：敲完就存，不用点保存。
  * 由 App 用 key={note.id} 挂载，切笔记直接重挂，省掉同步逻辑。
  */
-export function NoteView({ note, onChange, onDelete }: NoteViewProps) {
+export function NoteView({ dirty, note, onChange, onDelete }: NoteViewProps) {
   const [title, setTitle] = useState(note.title);
   const [body, setBody] = useState(note.body);
   const [savedAt, setSavedAt] = useState(note.updatedAt);
-  const first = useRef(true);
-  // 最新内容和「计时器还没到点」的标记放 ref 里，卸载时才拿得到
-  const latest = useRef({ note, onChange, title, body, pending: false });
-  latest.current = { ...latest.current, note, onChange, title, body };
-
-  // 停手 500ms 落盘
-  useEffect(() => {
-    if (first.current) {
-      first.current = false;
-      return;
-    }
-    latest.current.pending = true;
-    const timer = setTimeout(() => {
+  const [failed, setFailed] = useState(false);
+  const pending = title !== note.title || body !== note.body;
+  const save = () => {
+    try {
       const now = Date.now();
-      latest.current.pending = false;
       onChange({ ...note, title, body, updatedAt: now });
       setSavedAt(now);
-    }, 500);
+      setFailed(false);
+      dirty(false);
+    } catch {
+      setFailed(true);
+      dirty(true);
+    }
+  };
+  useEffect(() => {
+    dirty(pending);
+    if (!pending) return;
+    const timer = setTimeout(save, 400);
     return () => clearTimeout(timer);
-    // note / onChange 变动不该重开计时器，只跟着内容走
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [title, body]);
-
-  // 关标签、切到别条备忘（key 换了会重挂）时计时器还没到点的那段输入直接落盘，别丢
-  useEffect(() => () => {
-    const { note: last, onChange: tell, title: t, body: b, pending } = latest.current;
-    if (pending) tell({ ...last, title: t, body: b, updatedAt: Date.now() });
-  }, []);
+  }, [title, body, pending]);
 
   return (
     <div className="note-view">
       <div className="note-head">
-        <input
-          className="note-title"
-          value={title}
-          placeholder="无题"
-          onChange={(e) => setTitle(e.target.value)}
-        />
-        <span className="note-saved">{fmtWhen(savedAt)}存过</span>
+        <input className="note-title" value={title} placeholder="无题" onChange={(e) => setTitle(e.target.value)} />
+        {pending ? (
+          <button className="btn-ghost" onClick={save}>
+            {failed ? "保存失败，重试" : "立即保存"}
+          </button>
+        ) : (
+          <span className="note-saved">{fmtWhen(savedAt)}存过</span>
+        )}
         <button className="icon-btn sm" type="button" onClick={() => onDelete(note)} aria-label="删除备忘">
           <IconTrash size={15} />
         </button>

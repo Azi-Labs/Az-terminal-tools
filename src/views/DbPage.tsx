@@ -1,3 +1,5 @@
+import { storageError } from "../store";
+import { loadConnections } from "../store";
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { IconDatabase, IconLock, IconStar, IconTrash, IconX } from "../components/icons";
@@ -19,8 +21,15 @@ interface DbPageProps {
 }
 
 const same = (a: DbConn, b: DbConn) =>
-  a.kind === b.kind && a.name === b.name && a.host === b.host && a.port === b.port && a.username === b.username &&
-  (a.database ?? "") === (b.database ?? "") && a.color === b.color && a.group === b.group;
+  a.sshId === b.sshId &&
+  a.kind === b.kind &&
+  a.name === b.name &&
+  a.host === b.host &&
+  a.port === b.port &&
+  a.username === b.username &&
+  (a.database ?? "") === (b.database ?? "") &&
+  a.color === b.color &&
+  a.group === b.group;
 
 /**
  * 数据库连接的配置页：新建时独立成一个标签，已有的嵌在数据库标签的「配置」页里。
@@ -31,6 +40,7 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
   const [name, setName] = useState(db?.name ?? "");
   const [host, setHost] = useState(db?.host ?? "127.0.0.1");
   const [port, setPort] = useState(db?.port ?? 3306);
+  const [sshId, setSshId] = useState(db?.sshId || "");
   const [username, setUsername] = useState(db?.username ?? "root");
   const [database, setDatabase] = useState(db?.database ?? "");
   const [group, setGroup] = useState(db?.group ?? DEFAULT_GROUP);
@@ -42,8 +52,13 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
   const [handed, setHanded] = useState(false);
 
   useEffect(() => {
-    if (!db) { setSaved(false); return; }
-    invoke<boolean>("creds_has", { connId: db.id }).then(setSaved).catch(() => setSaved(false));
+    if (!db) {
+      setSaved(false);
+      return;
+    }
+    invoke<boolean>("creds_has", { connId: db.credentialKey ?? db.id })
+      .then(setSaved)
+      .catch(() => setSaved(false));
   }, [db]);
 
   const meta = DB_KINDS.find((one) => one.value === kind) ?? DB_KINDS[0];
@@ -64,6 +79,7 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
     host: host.trim(),
     port: Number(port) || meta.port,
     username: username.trim(),
+    sshId: sshId || undefined,
     database: database.trim() || undefined,
     color,
     group: group.trim() || DEFAULT_GROUP,
@@ -76,26 +92,44 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
   const badDbIndex = kind === "redis" && database.trim() !== "" && !/^\d{1,2}$/.test(database.trim());
   const valid = !missHost && !badPort && !badDbIndex;
   const dirty = db ? !same(draft, db) || secret !== "" : valid;
-  useEffect(() => { onDirtyChange(db ? dirty : false); }, [db, dirty, onDirtyChange]);
+  useEffect(() => {
+    onDirtyChange(
+      db
+        ? dirty
+        : !!(host !== "127.0.0.1" || name || secret || database || sshId || username !== "root" || port !== 3306 || kind !== "mysql"),
+    );
+  }, [db, dirty, onDirtyChange]);
 
   const save = (connect = false) => {
     setChecked(true);
     if (!valid) return;
     if (!dirty && !connect) return;
     const next: DbConn = { ...draft, id: db?.id ?? newId() };
+    try {
+      onSave(next, connect);
+    } catch {
+      return;
+    }
     if (db) {
-      if (secret) { onSecret?.(secret, remember); setHanded(true); }
+      if (secret) {
+        onSecret?.(secret, remember);
+        setHanded(true);
+      }
     } else {
       stashSecret(next.id, { secret, remember });
     }
     setSecret("");
-    onSave(next, connect);
     setChecked(false);
   };
 
   const forget = async () => {
     if (!db) return;
-    await invoke("creds_forget", { connId: db.id }).catch(() => {});
+    try {
+      await invoke("creds_forget", { connId: db.credentialKey ?? db.id });
+    } catch {
+      storageError("系统钥匙串清理失败");
+      return;
+    }
     setSaved(false);
   };
 
@@ -107,10 +141,16 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
           <h2>新建数据库连接</h2>
           <span className="page-sub">填主机和账号就行，密码可以等连接时再输</span>
           <span className="foot-spacer" />
-          <button className="btn-ghost sm" type="button" onClick={() => save(false)}>只创建</button>
-          <button className="btn-primary sm" type="button" onClick={() => save(true)}>创建并连接</button>
+          <button className="btn-ghost sm" type="button" onClick={() => save(false)}>
+            只创建
+          </button>
+          <button className="btn-primary sm" type="button" onClick={() => save(true)}>
+            创建并连接
+          </button>
           {onClose && (
-            <button className="icon-btn" type="button" onClick={onClose} aria-label="关闭"><IconX size={16} /></button>
+            <button className="icon-btn" type="button" onClick={onClose} aria-label="关闭">
+              <IconX size={16} />
+            </button>
           )}
         </div>
       )}
@@ -119,9 +159,14 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
           <span className="page-sub">改完记得保存，保存前不影响正在跑的连接。</span>
           <span className="foot-spacer" />
           {onDelete && (
-            <button className="btn-ghost sm danger" type="button" onClick={() => onDelete(db)}><IconTrash size={13} />删除</button>
+            <button className="btn-ghost sm danger" type="button" onClick={() => onDelete(db)}>
+              <IconTrash size={13} />
+              删除
+            </button>
           )}
-          <button className="btn-primary sm" type="button" disabled={!dirty} onClick={() => save(false)}>{dirty ? "保存" : "已保存"}</button>
+          <button className="btn-primary sm" type="button" disabled={!dirty} onClick={() => save(false)}>
+            {dirty ? "保存" : "已保存"}
+          </button>
         </div>
       )}
 
@@ -136,13 +181,21 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
         <div className="page-cols">
           <div className="page-col">
             <section className="page-card">
-              <h3><IconDatabase size={14} />基本</h3>
+              <h3>
+                <IconDatabase size={14} />
+                基本
+              </h3>
               <div className="form-grid">
                 <label className="field span2">
                   <span>类型</span>
                   <div className="seg">
                     {DB_KINDS.map((one) => (
-                      <button key={one.value} type="button" className={kind === one.value ? "on" : ""} onClick={() => changeKind(one.value)}>
+                      <button
+                        key={one.value}
+                        type="button"
+                        className={kind === one.value ? "on" : ""}
+                        onClick={() => changeKind(one.value)}
+                      >
                         {one.label}
                       </button>
                     ))}
@@ -155,6 +208,23 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
                 <label className="field">
                   <span>分组</span>
                   <input value={group} placeholder={DEFAULT_GROUP} onChange={(e) => setGroup(e.target.value)} />
+                </label>
+                <label className="field">
+                  <span>SSH 隧道</span>
+                  <select value={sshId} onChange={(e) => setSshId(e.target.value)}>
+                    <option value="">直接连接</option>
+                    {loadConnections()
+                      .filter((c) => c.protocol === "ssh")
+                      .map((c) => (
+                        <option key={c.id} value={c.id}>
+                          {c.name} · {c.host}
+                        </option>
+                      ))}
+                    {sshId && !loadConnections().some((c) => c.id === sshId) && (
+                      <option value={sshId}>原主机已删除，请重新选择</option>
+                    )}
+                  </select>
+                  {sshId && <small>先连接此 SSH 主机，再自动转发到下方地址</small>}
                 </label>
                 <label className={`field ${checked && missHost ? "bad" : ""}`}>
                   <span>主机</span>
@@ -170,7 +240,9 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
                   <input value={username} placeholder={meta.user || "留空"} onChange={(e) => setUsername(e.target.value)} />
                 </label>
                 <label className={`field ${checked && badDbIndex ? "bad" : ""}`}>
-                  <span>{kind === "redis" ? "库编号" : kind === "postgres" ? "数据库（必填，PG 连的时候就要指定）" : "默认库（可留空）"}</span>
+                  <span>
+                    {kind === "redis" ? "库编号" : kind === "postgres" ? "数据库（必填，PG 连的时候就要指定）" : "默认库（可留空）"}
+                  </span>
                   <input
                     value={database}
                     placeholder={kind === "redis" ? "0" : kind === "postgres" ? "留空按用户名" : "留空进去再 USE"}
@@ -185,12 +257,25 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
             </section>
 
             <section className="page-card">
-              <h3><IconStar size={14} />外观</h3>
+              <h3>
+                <IconStar size={14} />
+                外观
+              </h3>
               <div className="row-between">
-                <div className="label"><b>标签色</b><small>侧栏和标签上的小圆点</small></div>
+                <div className="label">
+                  <b>标签色</b>
+                  <small>侧栏和标签上的小圆点</small>
+                </div>
                 <div className="color-row">
                   {COLORS.map((one) => (
-                    <button key={one} type="button" className={`color-dot ${color === one ? "on" : ""}`} style={{ background: one }} onClick={() => setColor(one)} aria-label={one} />
+                    <button
+                      key={one}
+                      type="button"
+                      className={`color-dot ${color === one ? "on" : ""}`}
+                      style={{ background: one }}
+                      onClick={() => setColor(one)}
+                      aria-label={one}
+                    />
                   ))}
                 </div>
               </div>
@@ -199,11 +284,19 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
 
           <div className="page-col">
             <section className="page-card">
-              <h3><IconLock size={14} />密码</h3>
+              <h3>
+                <IconLock size={14} />
+                密码
+              </h3>
               {saved && !secret && !handed ? (
                 <div className="row-between">
-                  <div className="label"><b>已经记在系统钥匙串里</b><small>想换一条就在下面填新的</small></div>
-                  <button className="btn-ghost sm" type="button" onClick={forget}>忘掉</button>
+                  <div className="label">
+                    <b>已经记在系统钥匙串里</b>
+                    <small>想换一条就在下面填新的</small>
+                  </div>
+                  <button className="btn-ghost sm" type="button" onClick={forget}>
+                    忘掉
+                  </button>
                 </div>
               ) : null}
               <label className="field">
@@ -215,7 +308,10 @@ export function DbPage({ db, embedded, onSave, onSecret, onDelete, onDirtyChange
                     value={secret}
                     autoComplete="off"
                     placeholder={handed ? "已交给上面那条连接" : "现在填，或者留到连接时再输"}
-                    onChange={(e) => { setSecret(e.target.value); setHanded(false); }}
+                    onChange={(e) => {
+                      setSecret(e.target.value);
+                      setHanded(false);
+                    }}
                   />
                 </div>
               </label>

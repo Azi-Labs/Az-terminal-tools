@@ -22,6 +22,7 @@ export interface XferTask {
   status: "wait" | "run" | "done" | "fail";
   error?: string;
   /** 目标位置已经有东西了，用户点过头才准覆盖 */
+  expected?: Stat;
   overwrite?: boolean;
   /** 从这个字节数接着传（断点续传）；0 或不填就是从头 */
   resume?: number;
@@ -54,13 +55,15 @@ export async function findConflicts(tasks: XferTask[], sessionId: string): Promi
   const found: Conflict[] = [];
 
   const collect = async (list: XferTask[], stats: (Stat | null)[]) => {
+    if (stats.length !== list.length) throw new Error("目标清单不完整");
     list.forEach((task, i) => {
       const existing = stats[i];
-      if (existing && !existing.isDir) found.push({ task, existing });
+      if (existing?.isDir) throw new Error(task.to + " 已经是目录");
+      if (existing) found.push({ task, existing });
     });
   };
 
-  try {
+  {
     if (up.length > 0) {
       const stats = await invoke<(Stat | null)[]>("sftp_stat", { sessionId, paths: up.map((one) => one.to) });
       await collect(up, stats);
@@ -69,9 +72,6 @@ export async function findConflicts(tasks: XferTask[], sessionId: string): Promi
       const stats = await invoke<(Stat | null)[]>("local_stat", { paths: down.map((one) => one.to) });
       await collect(down, stats);
     }
-  } catch {
-    // 探测失败就当没冲突：Rust 侧还有一道 overwrite 兜底，不会闷声盖掉东西
-    return [];
   }
   return found;
 }
@@ -100,15 +100,31 @@ export async function planUpload(entries: FsEntry[], remoteDir: string): Promise
   const walk = async (entry: FsEntry, targetDir: string) => {
     if (entry.kind === "dir") {
       const to = joinRemote(targetDir, entry.name);
-      tasks.push({ id: nextId(), kind: "mkdir", dir: "up", from: entry.path, to, name: entry.name, size: 0, mtime: entry.mtime, status: "wait" });
+      tasks.push({
+        id: nextId(),
+        kind: "mkdir",
+        dir: "up",
+        from: entry.path,
+        to,
+        name: entry.name,
+        size: 0,
+        mtime: entry.mtime,
+        status: "wait",
+      });
       const listing = await invoke<FsListing>("local_list", { path: entry.path });
       for (const child of listing.entries) await walk(child, to);
       return;
     }
     tasks.push({
-      id: nextId(), kind: "file", dir: "up",
-      from: entry.path, to: joinRemote(targetDir, entry.name),
-      name: entry.name, size: entry.size, mtime: entry.mtime, status: "wait",
+      id: nextId(),
+      kind: "file",
+      dir: "up",
+      from: entry.path,
+      to: joinRemote(targetDir, entry.name),
+      name: entry.name,
+      size: entry.size,
+      mtime: entry.mtime,
+      status: "wait",
     });
   };
 
@@ -123,15 +139,31 @@ export async function planDownload(entries: FsEntry[], localDir: string, session
   const walk = async (entry: FsEntry, targetDir: string) => {
     if (entry.kind === "dir") {
       const to = joinLocal(targetDir, localName(entry.name));
-      tasks.push({ id: nextId(), kind: "mkdir", dir: "down", from: entry.path, to, name: entry.name, size: 0, mtime: entry.mtime, status: "wait" });
+      tasks.push({
+        id: nextId(),
+        kind: "mkdir",
+        dir: "down",
+        from: entry.path,
+        to,
+        name: entry.name,
+        size: 0,
+        mtime: entry.mtime,
+        status: "wait",
+      });
       const listing = await invoke<FsListing>("sftp_list", { sessionId, path: entry.path });
       for (const child of listing.entries) await walk(child, to);
       return;
     }
     tasks.push({
-      id: nextId(), kind: "file", dir: "down",
-      from: entry.path, to: joinLocal(targetDir, localName(entry.name)),
-      name: entry.name, size: entry.size, mtime: entry.mtime, status: "wait",
+      id: nextId(),
+      kind: "file",
+      dir: "down",
+      from: entry.path,
+      to: joinLocal(targetDir, localName(entry.name)),
+      name: entry.name,
+      size: entry.size,
+      mtime: entry.mtime,
+      status: "wait",
     });
   };
 
@@ -155,60 +187,61 @@ export interface SyncPlan {
   same: number;
 }
 
-export async function planSync(
-  entries: FsEntry[],
-  targetDir: string,
-  dir: "up" | "down",
-  sessionId: string,
-): Promise<SyncPlan> {
+export async function planSync(entries: FsEntry[], targetDir: string, dir: "up" | "down", sessionId: string): Promise<SyncPlan> {
   const all = dir === "up" ? await planUpload(entries, targetDir) : await planDownload(entries, targetDir, sessionId);
-  const files = all.filter((one) => one.kind === "file");
-  if (files.length === 0) return { tasks: all, fresh: 0, changed: 0, same: 0 };
-
-  // 目标端的情况一次问完
-  let stats: (Stat | null)[] = [];
-  try {
-    stats = dir === "up"
-      ? await invoke<(Stat | null)[]>("sftp_stat", { sessionId, paths: files.map((one) => one.to) })
-      : await invoke<(Stat | null)[]>("local_stat", { paths: files.map((one) => one.to) });
-  } catch {
-    // 问不到就当对面什么都没有，全传一遍（宁可多传，不要漏传）
-    return { tasks: all, fresh: files.length, changed: 0, same: 0 };
-  }
-
-  const skip = new Set<string>();
-  let fresh = 0;
-  let changed = 0;
-  let same = 0;
-
-  files.forEach((task, i) => {
+  const stats = await invoke<(Stat | null)[]>(dir === "up" ? "sftp_stat" : "local_stat", { sessionId, paths: all.map((t) => t.to) });
+  if (stats.length !== all.length) throw new Error("目标清单不完整");
+  let fresh = 0,
+    changed = 0,
+    same = 0;
+  const tasks = all.filter((task, i) => {
     const there = stats[i];
-    if (!there) { fresh += 1; return; }
-    // 大小一样、而且目标不比源旧 → 认为一致
-    if (there.size === task.size && (task.mtime === 0 || there.mtime >= task.mtime)) {
-      skip.add(task.id);
-      same += 1;
-      return;
+    if (!there) {
+      fresh++;
+      return true;
     }
-    changed += 1;
-    task.overwrite = true;
+    if (there.isDir !== (task.kind === "mkdir")) throw new Error(task.to + " 的文件类型冲突");
+    if (there.isDir || (there.size === task.size && there.mtime === task.mtime && task.mtime > 0)) {
+      same++;
+      return false;
+    }
+    changed++;
+    return true;
   });
+  return { tasks, fresh, changed, same };
+}
 
-  return { tasks: all.filter((one) => !skip.has(one.id)), fresh, changed, same };
+export type Choice = "skip" | "resume" | "overwrite" | "copy";
+export function resolveConflicts(tasks: XferTask[], hits: Conflict[], choices: Record<string, Choice>): XferTask[] {
+  const lookup = new Map(hits.map((h) => [h.task.id, h.existing]));
+  return tasks.flatMap<XferTask>((task) => {
+    const expected = lookup.get(task.id);
+    if (!expected) return [task];
+    switch (choices[task.id]) {
+      case "resume":
+        return expected.size > 0 && expected.size < task.size ? [{ ...task, expected, resume: expected.size, overwrite: false }] : [];
+      case "overwrite":
+        return [{ ...task, expected, overwrite: true, resume: 0 }];
+      case "copy":
+        return [{ ...task, to: task.to + " (副本)", overwrite: false, resume: 0, expected: undefined }];
+      default:
+        return [];
+    }
+  });
 }
 
 /** 从本机拖进来的裸路径（不知道是文件还是目录，问一下 Rust） */
 export async function planDroppedPaths(paths: string[], remoteDir: string): Promise<XferTask[]> {
   const entries: FsEntry[] = [];
   for (const path of paths) {
-    const name = path.replace(/[\\/]+$/, "").split(/[\\/]/).pop() ?? path;
-    // 能当目录列出来就是目录
-    try {
-      await invoke<FsListing>("local_list", { path });
-      entries.push({ name, path, kind: "dir", size: 0, mtime: 0 });
-    } catch {
-      entries.push({ name, path, kind: "file", size: 0, mtime: 0 });
-    }
+    const name =
+      path
+        .replace(/[\\/]+$/, "")
+        .split(/[\\/]/)
+        .pop() ?? path;
+    const [stat] = await invoke<(Stat | null)[]>("local_stat", { paths: [path] });
+    if (!stat) throw new Error(path + " 已不存在");
+    entries.push({ name, path, kind: stat.isDir ? "dir" : "file", size: stat.size, mtime: stat.mtime });
   }
   return planUpload(entries, remoteDir);
 }

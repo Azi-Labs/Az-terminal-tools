@@ -18,29 +18,49 @@ const KEYS = {
   dbs: "az-term-dbs",
 } as const;
 
+const blocked = new Set<string>();
+export function storageError(message: string) {
+  window.dispatchEvent(new CustomEvent("azterm:error", { detail: message }));
+  return new Error(message);
+}
 function read<T>(key: string): T[] {
-  let raw: string | null = null;
   try {
-    raw = localStorage.getItem(key);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed;
+    const raw = localStorage.getItem(key);
+    const data = raw === null ? [] : JSON.parse(raw);
+    if (Array.isArray(data)) {
+      blocked.delete(key);
+      return data;
+    }
   } catch {
-    // 下面统一处理
+    /* 未能读取时禁止用空列表覆盖原件 */
   }
-  // 解析不了（磁盘满写了半截之类）：不能静静返回空 —— 下一次 upsert 会用单条把整份盖掉。
-  // 原文挪到旁边留个底，至少还能手工救回来
-  try {
-    if (raw) localStorage.setItem(`${key}-corrupt-${Date.now()}`, raw);
-  } catch {}
+  if (!blocked.has(key)) queueMicrotask(() => storageError(key + " 无法读取，原数据已保留并暂停写入"));
+  blocked.add(key);
   return [];
 }
-
-function write<T>(key: string, list: T[]): T[] {
+function persist(key: string, value: unknown) {
+  if (blocked.has(key)) throw storageError(key + " 无法读取，请先恢复原数据");
   try {
-    localStorage.setItem(key, JSON.stringify(list));
-  } catch {}
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    throw storageError("本地保存失败，请检查可用空间和写入权限。更改尚未保存。");
+  }
+}
+function write<T>(key: string, list: T[]): T[] {
+  persist(key, list);
   return list;
+}
+
+// 导入只写这六类数据。校验或落盘失败时恢复导入前的原文。
+export function importBatch<T>(apply: () => T): T {
+  const before = [...Object.values(KEYS), SETTINGS_KEY].map((key) => [key, localStorage.getItem(key)] as const);
+  try {
+    return apply();
+  } catch (error) {
+    for (const [key, raw] of before) if (raw === null) localStorage.removeItem(key);
+    for (const [key, raw] of before) if (raw !== null && localStorage.getItem(key) !== raw) localStorage.setItem(key, raw);
+    throw error;
+  }
 }
 
 /** 通用增改：按 id 覆盖，没有就追加 */
@@ -53,17 +73,48 @@ function upsert<T extends { id: string }>(key: string, item: T): T[] {
 }
 
 function drop<T extends { id: string }>(key: string, id: string): T[] {
-  return write(key, read<T>(key).filter((one) => one.id !== id));
+  return write(
+    key,
+    read<T>(key).filter((one) => one.id !== id),
+  );
 }
 
 // —— 连接 ——
 export const loadConnections = () => read<Connection>(KEYS.connections);
-export const saveConnection = (conn: Connection) => upsert(KEYS.connections, conn);
+type Profile = Connection | DbConn;
+export function identity(c: Profile) {
+  return JSON.stringify([
+    c.host,
+    c.port,
+    c.username,
+    ...("protocol" in c ? [c.protocol, c.authType, c.keyPath, c.jumpId] : [c.kind, c.sshId]),
+  ]);
+}
+// 更改地址或账号后分配独立的本机凭据槽，旧凭据不能交给新目标。
+export function scoped<T extends Profile>(old: T | undefined, next: T): T {
+  const switched = old && identity(old) !== identity(next);
+  return { ...next, credentialKey: switched ? newId() : old?.credentialKey };
+}
+export const saveConnection = (conn: Connection) =>
+  upsert(
+    KEYS.connections,
+    scoped(
+      loadConnections().find((c) => c.id === conn.id),
+      conn,
+    ),
+  );
 export const deleteConnection = (id: string) => drop<Connection>(KEYS.connections, id);
 
 // —— 数据库连接 ——
 export const loadDbs = () => read<DbConn>(KEYS.dbs);
-export const saveDb = (db: DbConn) => upsert(KEYS.dbs, db);
+export const saveDb = (db: DbConn) =>
+  upsert(
+    KEYS.dbs,
+    scoped(
+      loadDbs().find((d) => d.id === db.id),
+      db,
+    ),
+  );
 export const deleteDb = (id: string) => drop<DbConn>(KEYS.dbs, id);
 
 // —— 指令库 ——
@@ -116,6 +167,9 @@ export interface AppSettings {
   /** 终端配色方案 id 和字号 */
   termScheme: string;
   termFontSize: number;
+  lineHeight: number;
+  cursor: "block" | "bar" | "underline";
+  font: "Cascadia Code" | "Consolas" | "JetBrains Mono";
   /** 终端用深版还是浅版：auto = 跟着界面深浅走 */
   termVariant: "auto" | "dark" | "light";
   /** 每条命令之间画一条细分割线 */
@@ -124,6 +178,7 @@ export interface AppSettings {
   hostPolicy: "auto" | "ask" | "off";
   /** 同时传几个文件：小文件多的目录靠这个提速，但线路差的时候别开太大 */
   xferLanes: number;
+  conflict: "ask" | "skip" | "copy";
   /** 掉线自动接回来（手上有凭据时才会自动，否则还是要你输密码） */
   autoReconnect: boolean;
   /** 下次打开时把上次的标签摆回来 */
@@ -154,11 +209,15 @@ const DEFAULT_SETTINGS: AppSettings = {
   foldServers: false,
   foldDb: true,
   termScheme: "az",
-  termFontSize: 13,
-  termVariant: "auto",
+  termFontSize: 14,
+  lineHeight: 120,
+  cursor: "block",
+  font: "Cascadia Code",
+  termVariant: "dark",
   termDivider: true,
   hostPolicy: "auto",
   xferLanes: 3,
+  conflict: "ask",
   autoReconnect: true,
   restoreTabs: true,
   updateNotice: true,
@@ -187,10 +246,14 @@ function cleanSettings(raw: unknown): AppSettings {
     foldServers: bool(s.foldServers, D.foldServers),
     foldDb: bool(s.foldDb, D.foldDb),
     termScheme: typeof s.termScheme === "string" && s.termScheme ? s.termScheme : D.termScheme,
+    lineHeight: int(s.lineHeight, D.lineHeight, 100, 180),
+    cursor: s.cursor === "bar" || s.cursor === "underline" ? s.cursor : "block",
+    font: s.font === "Consolas" || s.font === "JetBrains Mono" ? s.font : D.font,
     termFontSize: int(s.termFontSize, D.termFontSize, 8, 40),
     termVariant: oneOf(s.termVariant, ["auto", "dark", "light"] as const, D.termVariant),
     termDivider: bool(s.termDivider, D.termDivider),
     hostPolicy: oneOf(s.hostPolicy, ["auto", "ask", "off"] as const, D.hostPolicy),
+    conflict: oneOf(s.conflict, ["ask", "skip", "copy"] as const, D.conflict),
     xferLanes: int(s.xferLanes, D.xferLanes, 1, 16),
     autoReconnect: bool(s.autoReconnect, D.autoReconnect),
     restoreTabs: bool(s.restoreTabs, D.restoreTabs),
@@ -204,17 +267,20 @@ export function loadSettings(): AppSettings {
   try {
     const raw = localStorage.getItem(SETTINGS_KEY);
     if (!raw) return DEFAULT_SETTINGS;
-    return cleanSettings(JSON.parse(raw));
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) throw Error();
+    return cleanSettings(parsed);
   } catch {
+    blocked.add(SETTINGS_KEY);
+    queueMicrotask(() => storageError("设置读取失败，原数据已保留"));
     return DEFAULT_SETTINGS;
   }
 }
 
 export function saveSettings(settings: AppSettings): AppSettings {
   const clean = cleanSettings(settings);
-  try {
-    localStorage.setItem(SETTINGS_KEY, JSON.stringify(clean));
-  } catch {}
+  persist(SETTINGS_KEY, clean);
+  window.dispatchEvent(new CustomEvent("azterm:settings", { detail: clean }));
   return clean;
 }
 
@@ -252,7 +318,10 @@ export function saveOpenTabs(tabs: SavedTab[]) {
  * 不清的话它们会一直躺在 localStorage 里，新建的连接还可能捡到同 id 的旧记录。
  */
 export function forgetScope(scope: string) {
-  write(KEYS.bookmarks, read<Bookmark>(KEYS.bookmarks).filter((one) => one.scope !== scope));
+  write(
+    KEYS.bookmarks,
+    read<Bookmark>(KEYS.bookmarks).filter((one) => one.scope !== scope),
+  );
   try {
     const raw = localStorage.getItem(DIRS_KEY);
     if (!raw) return;
