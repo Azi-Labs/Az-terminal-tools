@@ -961,7 +961,7 @@ export function Settings({
             </div>
             <p className="page-meta">
               Azi36 家族第 002 号产品 AzTerm · 桌面版（Windows / macOS）<br />
-              开源于 github.com/Azi36/Az-terminal-tools · 官网 term.azi36.com
+              开源于 github.com/Azi-Labs/Az-terminal-tools · 官网 term.azi36.com
             </p>
           </section>
         </div>

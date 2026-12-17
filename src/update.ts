@@ -63,7 +63,7 @@ export async function checkRelease(current: string): Promise<Release | null> {
       notes: typeof data.notes === "string" ? data.notes : "",
       url: typeof data.url === "string" && /^https:\/\//.test(data.url)
         ? data.url
-        : "https://github.com/Azi36/Az-terminal-tools/releases/latest",
+        : "https://github.com/Azi-Labs/Az-terminal-tools/releases/latest",
       pubDate: typeof data.pubDate === "string" ? data.pubDate : undefined,
     };
   } catch {
