@@ -3,17 +3,18 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <title>AzTerm · SSH / SFTP 终端工具</title>
-  <meta name="description" content="AzTerm 桌面 SSH 终端工具：终端 / SFTP 双栏 / 端口转发 / 跳板机，免费无账号不过期。Windows 与 macOS。">
+  <title>AzTerm · SSH 终端、SFTP 与数据库工作区</title>
+  <meta name="description" content="在一个窗口管理多台主机，分屏操作终端、双栏传输文件、查询数据库和查看主机负载。支持 Windows 和 macOS，免费开源，无需注册。">
   <link rel="canonical" href="https://term.azi36.com/">
   <meta property="og:type" content="website">
   <meta property="og:site_name" content="Azi36">
-  <meta property="og:title" content="AzTerm · SSH / SFTP 终端工具">
-  <meta property="og:description" content="连服务器这件事，本来就不该要账号。">
+  <meta property="og:title" content="AzTerm · SSH 终端、SFTP 与数据库工作区">
+  <meta property="og:description" content="在一个窗口管理多台主机，分屏操作终端、双栏传输文件、查询数据库和查看主机负载。支持 Windows 和 macOS，免费开源，无需注册。">
   <meta property="og:url" content="https://term.azi36.com/">
-  <meta property="og:image" content="https://azi36.com/assets/img/og.png">
+  <meta property="og:image" content="https://term.azi36.com/assets/img/azterm-share.png">
   <meta property="og:image:width" content="1200">
   <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="AzTerm 终端和主机监控工作区">
   <meta name="twitter:card" content="summary_large_image">
   <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#17181b" media="(prefers-color-scheme: dark)">
@@ -22,41 +23,21 @@
   <link rel="stylesheet" href="assets/style.css?v=34">
   <link rel="preconnect" href="https://api.azi36.com" crossorigin>
   <script src="assets/site.js?v=14" defer></script>
-  <link rel="icon" href="assets/az-term.svg">
+  <link rel="icon" type="image/png" href="assets/img/azterm-64.png">
+  <link rel="apple-touch-icon" href="assets/img/azterm.png">
   <style>
     /* 这一页专有的零件。主站样式表里没有对应组件的才写在这儿，
        颜色圆角一律用主站变量，不自己发明。 */
 
     /* —— 呼吸感：这一页是给人看的，不是塞满的 —— */
     main > section { margin: 0 0 86px; }
-    main > section:first-of-type { margin-bottom: 64px; }
+    main > section:first-of-type { margin-bottom: 0; }
     @media (max-width: 860px) { main > section { margin-bottom: 60px; } }
 
-    /* —— 站标 ——
-       主站那套 hover 生长是给「^ 描边 + 圆点弹出」写的：它给所有 path 铺
-       stroke-dasharray:48 再统一描边动画。这个标志是「> + 光标块 + 进度条」，
-       套上去会把填充的方块也搅了，所以先把那套关掉，再按这个图形自己写一套：
-       提示符先描出来 → 光标弹出 → 进度条走满。 */
-    .site-header .site-logo .logo-mark svg path { stroke-dasharray: none; }
-    .site-header .site-logo .logo-mark:hover svg path { animation: none; }
-
-    /* 注意特异度：上面那条关闭规则是 .site-header .site-logo .logo-mark svg path，
-       下面必须比它更具体（多带一个 path.类名），否则自己的动画会被自己关掉 */
-    .site-header .site-logo .logo-mark svg path.lm-prompt { stroke-dasharray: 21; stroke-dashoffset: 0; }
-    .site-header .site-logo .logo-mark svg path.lm-fill { stroke-dasharray: 9; stroke-dashoffset: 0; }
-    .site-header .site-logo .logo-mark svg .lm-cursor { transform-box: fill-box; transform-origin: center; }
-
-    .site-header .site-logo .logo-mark:hover svg path.lm-prompt { animation: lm-draw .42s var(--ease) both; }
-    .site-header .site-logo .logo-mark:hover svg .lm-cursor { animation: lm-pop .34s .34s var(--ease) both; }
-    .site-header .site-logo .logo-mark:hover svg path.lm-fill { animation: lm-run .45s .46s var(--ease) both; }
-
-    @keyframes lm-draw { from { stroke-dashoffset: 21; } to { stroke-dashoffset: 0; } }
-    @keyframes lm-pop { 0% { transform: scale(0); } 68% { transform: scale(1.3); } 100% { transform: scale(1); } }
-    @keyframes lm-run { from { stroke-dashoffset: 9; } to { stroke-dashoffset: 0; } }
-    @media (prefers-reduced-motion: reduce) {
-      .site-header .site-logo .logo-mark:hover svg * { animation: none !important; }
+    .site-header .app-mark { width:42px; height:42px; transition:transform .25s var(--ease); }
+    @media (prefers-reduced-motion:no-preference) {
+      .site-header .site-logo:hover .app-mark { transform:rotate(-6deg); }
     }
-
     /* 站名。不叫 .wordmark 是为了避开主站 site.js 的彩蛋，样式补回来 */
     .brand-name b { color: var(--brand); font-weight: 700; }
     @media (max-width: 560px) { .brand-name { display: none; } }
@@ -71,199 +52,95 @@
       transition: transform .18s var(--ease), border-color .18s var(--ease);
     }
     .dl-btn:hover { transform: translateY(-2px); border-color: var(--brand); }
-    .dl-btn.primary { background: var(--brand); border-color: var(--brand); color: #fff; }
-    .dl-btn.primary:hover { background: var(--brand-hover); }
     .dl-btn svg { width: 24px; height: 24px; flex: none; }
     .dl-btn b { display: block; font-size: 15px; line-height: 1.3; }
     .dl-btn small { opacity: .72; font-size: 12px; }
     .dl-note { color: var(--text-3); font-size: 12.5px; margin: 6px 0 0; line-height: 1.8; }
 
-    /* —— 功能：左边一列卡片，右边一张大图，自动轮播 ——
-       原来五段「文字 + 图」交替往下排，读到第三段就累了。
-       改成同一块地方换内容：想看哪个点哪个，不点就自己轮。 */
-    /* 高度以右边那张图为准（start，不是 stretch）。
-       之前是反过来：图去够五张卡片摞起来的高度，一千来像素，
-       底下三分之二全是空黑，卡片也跟着摊成一大片。 */
-    .feat { display: grid; grid-template-columns: minmax(0, 286px) minmax(0, 1fr); gap: 22px; align-items: start; margin-top: 22px; }
-    .feat-list { display: grid; gap: 7px; align-content: start; min-height: 272px; }
-    .feat-card {
-      position: relative; overflow: hidden;
-      display: grid; grid-template-columns: auto minmax(0, 1fr);
-      align-items: center; gap: 0 9px; padding: 9px 13px 10px;
-      border: 1px solid var(--border); border-radius: var(--radius);
-      background: var(--bg); color: inherit; text-align: left; cursor: pointer;
-      font: inherit; transition: border-color .2s var(--ease), background .2s var(--ease);
+    /* 预览区直接展示客户端，图和下方说明随选中的标签变化。 */
+    .preview {
+      min-width:0; width:100%; position:relative; scroll-margin-top:96px;
+      --tint: color-mix(in srgb,var(--accent) 13%,var(--bg));
     }
-    .feat-card:hover { border-color: var(--text-3); }
-    .feat-card.on { border-color: var(--brand); background: var(--brand-light); }
-    .feat-card b { font-size: 14px; font-weight: 600; line-height: 1.5; }
-    /* 说明只给当前这张看：五段一起铺开，左边就比右边高出一大截，
-       也就是上面那个「图去够卡片」的病根 */
-    .feat-card small {
-      grid-column: 1 / -1; overflow: hidden; max-height: 0; opacity: 0;
-      color: var(--text-3); font-size: 12.5px; line-height: 1.65;
-      transition: max-height .3s var(--ease), opacity .25s var(--ease), margin-top .3s var(--ease);
+    .preview-meta, .zoom-head {
+      display:flex; align-items:center; justify-content:space-between; gap:12px;
+      font-size:13px; line-height:1.6; color:var(--text-2);
     }
-    .feat-card.on small { max-height: 60px; opacity: 1; margin-top: 3px; }
-    .feat-card .feat-tag {
-      padding: 1px 8px; border-radius: 999px;
-      background: var(--bg-hover); color: var(--text-3); font-size: 11px; font-weight: 700;
+    .preview-meta { margin-bottom:12px; }
+    .preview-meta strong { color:var(--key-ink); font-weight:650; }
+    .preview-meta span { margin-inline:6px; }
+    .preview button, .zoom-head button {
+      background:transparent; color:inherit; border:0; font:inherit; cursor:pointer;
     }
-    .feat-card.on .feat-tag { background: var(--brand); color: #fff; }
-    /* 当前这张底部走一条进度条，告诉你还有多久翻下一张 */
-    .feat-card i {
-      position: absolute; left: 0; bottom: 0; height: 2px; width: 0;
-      background: var(--brand);
+    .preview-meta button, .zoom-head button {
+      display:inline-flex; align-items:center; gap:6px; padding:5px 0; color:var(--text-2);
     }
-    .feat-card.on i { animation: feat-tick var(--dur, 6s) linear both; }
-    .feat.paused .feat-card.on i { animation-play-state: paused; }
-    @keyframes feat-tick { from { width: 0; } to { width: 100%; } }
+    .preview-meta button:hover, .zoom-head button:hover { color:var(--key-ink); }
+    .preview .screen {
+      display:block; padding:0; width:100%; overflow:hidden; cursor:zoom-in;
+      background:var(--bg-soft); border:1px solid var(--border); border-radius:var(--radius-lg);
+      box-shadow:var(--shadow-float);
+    }
+    .screen img { display:block; width:100%; height:auto; }
+    .preview-tabs {
+      display:flex; align-items:center; justify-content:center; margin-top:21px;
+      gap:clamp(2px,.5vw,8px);
+    }
+    .preview-tabs button {
+      color:var(--text-2); padding:7px clamp(8px,1vw,17px); font-size:14px;
+      white-space:nowrap; border-radius:var(--radius); line-height:1.5;
+    }
+    .preview-tabs button:hover { background:var(--bg-hover); color:var(--text); }
+    .preview-tabs button[aria-selected="true"] { background:var(--tint); color:var(--key-ink); font-weight:650; }
+    .preview-caption { min-height:1.65em; margin:11px auto 0; color:var(--text-2); text-align:center; font-size:14px; line-height:1.65; }
+    .preview button:focus-visible, .zoom-head button:focus-visible {
+      outline:2px solid var(--key-ink); outline-offset:2px;
+    }
+    #zoom {
+      width:min(96vw, 135svh,1452px); max-width:none; max-height:95svh; padding:0; margin:auto;
+      color:var(--text); background:var(--bg); border:1px solid var(--border);
+      border-radius:var(--radius-lg); box-shadow:var(--shadow-float); overflow:auto;
+    }
+    #zoom::backdrop { background:color-mix(in srgb,var(--dark-bg, var(--text)) 75%,transparent); }
+    .zoom-head { padding:8px 18px; border-bottom:1px solid var(--border); }
+    .zoom-head strong { margin-right:auto; }
+    .zoom-body { overflow:auto; overscroll-behavior:contain; }
+    .zoom-body img { display:block; width:100%; height:auto; }
+    html:has(#zoom[open]) { overflow:hidden; }
 
-    /* 舞台：所有面板叠在同一个格子里，高度写死一个值，切换时不跳；
-       跟左边卡片列的 min-height 是同一个数，两栏底边对得齐 */
-    .feat-stage { display: grid; height: 272px; }
-    .feat-panel {
-      grid-area: 1 / 1; opacity: 0; visibility: hidden;
-      transform: translateY(6px);
-      transition: opacity .34s var(--ease), transform .34s var(--ease), visibility .34s;
+    .playground {
+      display:grid; grid-template-columns:minmax(0,.78fr) minmax(0,1.22fr);
+      gap:6%; align-items:center; padding-top:clamp(40px,5vw,80px); border-top:1px solid var(--border);
     }
-    .feat-panel.on { opacity: 1; visibility: visible; transform: none; }
-    /* 面板里的界面图撑满整格：外壳 flex，内容区吃掉剩余高度 */
-    .feat-panel { display: flex; }
-    .feat-panel .app-shot { flex: 1; display: flex; flex-direction: column; min-width: 0; }
-    .feat-panel .app-pane { flex: 1; }
-    /* 双栏那张是 grid：两栏吃满，底部进度条贴着下沿 */
-    .feat-panel .fs-shot { flex: 1; grid-template-rows: 1fr auto; }
-    .feat-panel .fs-side { align-content: start; }
-
-    @media (prefers-reduced-motion: reduce) {
-      .feat-card.on i { animation: none; width: 100%; }
-      .feat-panel { transition: none; }
+    .play-copy img { display:block; width:105px; height:auto; margin-bottom:22px; }
+    main #try h2 { margin-bottom:14px; }
+    .play-copy p { max-width:26em; color:var(--text-2); line-height:1.9; font-size:16px; }
+    .play-copy ul { list-style:none; display:grid; gap:12px; padding:0; margin:25px 0 0; }
+    .play-copy li { display:flex; gap:12px; align-items:baseline; color:var(--text-2); font-size:14px; line-height:1.7; }
+    .play-copy li b { color:var(--key-ink); white-space:nowrap; }
+    .play-copy code { font-family:var(--console-font); color:var(--text); }
+    @media(max-width:940px) {
+      .preview { max-width:740px; }
+      .playground { grid-template-columns:minmax(0,1fr); gap:26px; justify-items:center; }
+      .play-copy { width:min(100%,690px); }
+      .play-copy img { float:right; width:85px; margin:0 0 8px 16px; }
+      .play-copy p { max-width:none; }
+      .play-copy ul { display:none; }
+      .zoom-body img { min-width:min(1100px,118svh); }
     }
-    @media (max-width: 900px) {
-      .feat { grid-template-columns: 1fr; gap: 18px; }
-      /* 窄屏卡片横着排，高度不再需要跟右边对齐 */
-      .feat-list { grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); min-height: 0; }
-      .feat-stage { height: 286px; }
+    @media(max-width:620px) {
+      .menu a[href="#trust"] { display:none; }
+      .preview-tabs { margin-top:14px; gap:1px; justify-content:space-between; }
+      .preview-tabs button { font-size:clamp(12px,3.5vw,14px); padding:8px clamp(3px,1.3vw,8px); }
+      .preview-meta, .zoom-head { font-size:12px; }
+      .preview-meta { margin-bottom:6px; }
+      .preview-caption { margin-top:7px; min-height:3.3em; font-size:13px; text-wrap:balance; }
+      .play-copy img { width:66px; }
+      .play-copy p { font-size:14px; }
+      .zoom-head { padding-inline:12px; }
+      .zoom-head strong { font-size:0; }
+      .zoom-head strong span { font-size:13px; }
     }
-    @media (max-width: 560px) { .feat-stage { height: 268px; } }
-
-    /* 界面示意：纯 CSS 画的，画的是软件里真有的东西 */
-    .app-shot { border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; box-shadow: var(--shadow-float); background: var(--bg); }
-    .app-bar { display: flex; align-items: center; gap: 7px; padding: 9px 12px; background: var(--bg-soft); border-bottom: 1px solid var(--border); }
-    .app-bar i { width: 10px; height: 10px; border-radius: 50%; background: #ff5f57; }
-    .app-bar i:nth-child(2) { background: #febc2e; }
-    .app-bar i:nth-child(3) { background: #28c840; }
-    .app-bar em { margin-left: 6px; color: var(--text-3); font-size: 11.5px; font-style: normal; }
-    .app-body { display: grid; grid-template-columns: 148px 1fr; min-height: 330px; }
-    .app-side { padding: 11px 10px; border-right: 1px solid var(--border); background: var(--bg-soft); font-size: 12.5px; }
-    .app-side b { display: block; margin-bottom: 8px; padding-left: 6px; color: var(--text-3); font-size: 10.5px; letter-spacing: .06em; }
-    /* 左边这几台是真能点的，所以是 button 不是 span */
-    .app-side button {
-      width: 100%; display: flex; align-items: center; gap: 7px;
-      padding: 6px 7px; border: 0; border-radius: 6px; background: none;
-      font: inherit; color: var(--text-2); text-align: left;
-      transition: background .18s var(--ease), color .18s var(--ease);
-    }
-    .app-side button:hover { background: var(--bg-hover); color: var(--text); }
-    .app-side button.on { background: var(--brand-light); color: var(--brand); font-weight: 600; }
-    .app-side em { width: 7px; height: 7px; border-radius: 50%; background: #28c840; flex: none; }
-    .app-side em.off { background: var(--text-3); }
-    .app-main { display: flex; flex-direction: column; min-width: 0; }
-    .app-tabs { display: flex; gap: 2px; padding: 7px 8px 0; border-bottom: 1px solid var(--border); background: var(--bg-soft); font-size: 12.5px; }
-    .app-tabs button {
-      padding: 6px 12px; border: 0; border-radius: 6px 6px 0 0; background: none;
-      font: inherit; color: var(--text-3);
-      transition: background .18s var(--ease), color .18s var(--ease);
-    }
-    .app-tabs button:hover { color: var(--text-2); background: var(--bg-hover); }
-    .app-tabs button.on { background: var(--bg); color: var(--brand); font-weight: 600; box-shadow: inset 0 -2px 0 var(--brand); }
-    /* 键盘也要看得见自己在哪 */
-    .app-side button:focus-visible, .app-tabs button:focus-visible { outline: 2px solid var(--brand); outline-offset: -2px; }
-    /* 四个标签页叠在同一格里，切换时窗口大小不动 */
-    .app-stage { flex: 1; display: grid; min-width: 0; }
-    .app-tp {
-      grid-area: 1 / 1; display: flex; min-width: 0;
-      opacity: 0; visibility: hidden;
-      transition: opacity .24s var(--ease), visibility .24s;
-    }
-    .app-tp.on { opacity: 1; visibility: visible; }
-    .app-tp > * { flex: 1; min-width: 0; }
-    .app-pane { flex: 1; padding: 15px 17px; background: #1d1e22; color: #e9e9ec; font-family: ui-monospace, "Cascadia Code", Consolas, monospace; font-size: 12.5px; line-height: 1.95; overflow: hidden; }
-    .app-pane .p { color: #7d95ff; } .app-pane .ok { color: #28c840; } .app-pane .dim { color: #71717a; } .app-pane .warn { color: #e2b93d; }
-    /* 深色下页面底色本来就近黑，终端再用 #1d1e22 就跟窗口边框糊在一起了，
-       压深一档，让「这块是终端」这件事在两种主题下都一眼看得出。
-       （这一对要逐行一致，跟主站的做法一样） */
-    :root[data-theme="dark"] .app-pane { background: #0c0d12; }
-    @media (prefers-color-scheme: dark) {
-      :root:not([data-theme="light"]) .app-pane { background: #0c0d12; }
-    }
-
-    /* 配置页那种「标签 + 值」的行 */
-    .app-pane .kv { display: grid; grid-template-columns: 52px minmax(0, 1fr); gap: 10px; }
-    .app-pane .kv i { font-style: normal; color: #71717a; }
-    /* 光标：只闪它一个 */
-    .app-pane .cur { display: inline-block; width: 7px; height: 13px; vertical-align: -2px; background: #9aa0ad; animation: cur-blink 1.15s steps(1) infinite; }
-    @keyframes cur-blink { 0%, 55% { opacity: 1; } 56%, 100% { opacity: 0; } }
-
-    /* 窗口下面那句提示：不写没人知道这窗口能点 */
-    .shot-hint { margin: 10px 2px 0; color: var(--text-3); font-size: 12.5px; }
-
-    /* 窄屏：机器列表横过来排一行，终端别再被挤成一条 */
-    @media (max-width: 620px) {
-      .app-body { grid-template-columns: 1fr; min-height: 0; }
-      .app-side { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; padding: 8px 9px; border-right: 0; border-bottom: 1px solid var(--border); }
-      .app-side b { margin: 0 4px 0 0; padding: 0; }
-      .app-side button { width: auto; padding: 4px 9px; border-radius: 999px; }
-      .app-stage { min-height: 250px; }
-      .app-pane { font-size: 11.5px; padding: 12px 13px; }
-      .app-pane .kv { grid-template-columns: 44px minmax(0, 1fr); gap: 8px; }
-    }
-
-    /* —— 终端逐行打出来 ——
-       一条从左往右的擦除，steps 让它一格一格走，像光标在推。
-       行与行错开出场，读起来就是「命令刚敲完、结果正在回」。 */
-    @keyframes term-line { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
-    .app-pane > div { animation: term-line .32s steps(20, end) both; }
-    .app-pane > div:nth-child(1) { animation-delay: .08s; }
-    .app-pane > div:nth-child(2) { animation-delay: .24s; }
-    .app-pane > div:nth-child(3) { animation-delay: .40s; }
-    .app-pane > div:nth-child(4) { animation-delay: .56s; }
-    .app-pane > div:nth-child(5) { animation-delay: .72s; }
-    .app-pane > div:nth-child(6) { animation-delay: .88s; }
-    .app-pane > div:nth-child(7) { animation-delay: 1.04s; }
-    .app-pane > div:nth-child(8) { animation-delay: 1.20s; }
-    /* 没轮到的面板先按住，轮到了才开演（暂停会把 delay 一起冻住） */
-    .app-tp .app-pane > div, .feat-panel .app-pane > div { animation-play-state: paused; }
-    .app-tp.on .app-pane > div, .feat-panel.on .app-pane > div { animation-play-state: running; }
-    /* 文件面板：一行行冒出来，进度条跟着往前走 */
-    @keyframes fs-in { from { opacity: 0; transform: translateY(4px); } to { opacity: 1; transform: none; } }
-    @keyframes fs-fill { from { width: 0; } to { width: 62%; } }
-    .fs-side div { animation: fs-in .3s var(--ease) both; }
-    .fs-side div:nth-child(2) { animation-delay: .10s; }
-    .fs-side div:nth-child(3) { animation-delay: .22s; }
-    .fs-side div:nth-child(4) { animation-delay: .34s; }
-    .fs-side div:nth-child(5) { animation-delay: .46s; }
-    .fs-side div:nth-child(6) { animation-delay: .58s; }
-    .fs-bar i b { animation: fs-fill 2.4s var(--ease) .7s both; }
-    .app-tp .fs-side div, .app-tp .fs-bar i b,
-    .feat-panel .fs-side div, .feat-panel .fs-bar i b { animation-play-state: paused; }
-    .app-tp.on .fs-side div, .app-tp.on .fs-bar i b,
-    .feat-panel.on .fs-side div, .feat-panel.on .fs-bar i b { animation-play-state: running; }
-    @media (prefers-reduced-motion: reduce) {
-      .app-pane > div, .fs-side div, .fs-bar i b { animation: none !important; }
-      .app-pane .cur { animation: none; }
-    }
-    /* 双栏文件面板的示意 */
-    .fs-shot { display: grid; grid-template-columns: 1fr 1fr; gap: 1px; background: var(--border); font-size: 11.5px; }
-    .fs-side { background: var(--bg); padding: 10px 12px; min-width: 0; }
-    .fs-side b { display: block; margin-bottom: 7px; color: var(--text-3); font-size: 10.5px; letter-spacing: .06em; }
-    .fs-side div { display: flex; justify-content: space-between; gap: 8px; padding: 4px; border-radius: 5px; color: var(--text-2); white-space: nowrap; }
-    .fs-side div.sel { background: var(--brand-light); color: var(--brand); }
-    .fs-side small { color: var(--text-3); }
-    .fs-bar { grid-column: 1 / -1; display: flex; align-items: center; gap: 9px; padding: 8px 12px; background: var(--bg-soft); color: var(--text-2); font-size: 11px; }
-    .fs-bar i { flex: 1; height: 4px; border-radius: 999px; background: var(--bg-hover); overflow: hidden; }
-    .fs-bar i b { display: block; width: 62%; height: 100%; background: var(--brand); }
 
     .install-grid {
       display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr);
@@ -324,11 +201,7 @@
       transition: color .2s, background .2s;
     }
     .nav-repo:hover { color: var(--text); background: var(--bg-hover); }
-    .nav-repo img { width: 26px; height: 26px; border-radius: 50%; display: block; }
-    @media (max-width: 430px) {
-      .nav-repo { width: 28px; height: 28px; }
-      .nav-repo img { width: 22px; height: 22px; }
-    }
+    .nav-repo svg { width: 22px; height: 22px; }
 
     /* 桌面终端，亮暗主题下屏幕和按键都保留硬件的明暗层次 */
     body.ch-purple {
@@ -354,10 +227,11 @@
     .menu { display:flex; gap:clamp(20px,3.6vw,60px); }
     .menu a { font-size:14px; font-weight:620; text-decoration:none; color:var(--text-2); }
     .menu a:hover { color:var(--key-ink); }
-    main.container { padding-top:0; }
+    main.container { padding-block:0; }
+    main > #download { margin-bottom:0; }
     .terminal-intro {
-      display:grid; grid-template-columns:minmax(0, .78fr) minmax(0,1.22fr); align-items:center;
-      gap:6%; padding:clamp(52px,9svh,132px) 0; min-height:min(79svh,820px);
+      display:grid; grid-template-columns:minmax(0, .74fr) minmax(0,1.26fr); align-items:center;
+      gap:4%; padding:clamp(44px,7svh,96px) 0; min-height:min(81svh,860px);
       position:relative; isolation:isolate; margin-bottom:0;
     }
     .intro-glow { position:absolute; inset:0; z-index:-1; pointer-events:none; }
@@ -375,9 +249,11 @@
     .terminal-intro h2 { font-size:clamp(22px,2.05vw,32px); margin:0; letter-spacing:-.03em; line-height:1.45; }
     .terminal-intro .intro { font-size:16px; line-height:1.9; color:var(--text-2); max-width:25em; margin-top:16px; }
     .dl-row .dl-btn.primary { background:var(--key-ink); border-color:var(--key-ink); color:var(--bg); }
-    .dl-btn.primary:hover { background:var(--text); }
+    .dl-row .dl-btn.primary:hover { background:var(--text); }
     .dl-row .dl-btn small { opacity:.94; }
+    .terminal-intro .dl-btn { white-space:nowrap; }
     .dl-row .dl-btn i { font-style:normal; }
+    .dl-row .dl-btn { min-height:64px; }
     .dl-note, .trust small { color:var(--text-2); }
     .dl-note a { color:var(--key-ink); margin-left:10px; }
     .deck {
@@ -444,25 +320,25 @@
     #trust .trust { border-radius:0; background:none; border-inline:0; padding-block:15px; }
     #trust b { font-size:16px; }
     #trust small { font-size:14px; line-height:1.8; margin-top:8px; }
-    .feat-card small, .feat-panel p { color:var(--text-2); }
     @media(prefers-reduced-motion:no-preference) {
-      .intro-copy,.deck,.pane { animation:recede .52s var(--ease) backwards; }
-      .deck { animation-delay:.09s; }
+      .intro-copy,.preview,.pane { animation:recede .52s var(--ease) backwards; }
+      .preview { animation-delay:.09s; }
       .pane { animation-duration:.24s; }
       .terminal-intro h1::after { animation:dim 2.8s ease-in-out infinite alternate; }
       @keyframes recede { from { opacity:0; transform:translateY(10px); } }
       @keyframes dim { to { opacity:.36; } }
     }
-    @media(max-width:1100px) {
+    @media(max-width:1140px) {
       .terminal-intro { gap:4%; }
-      .dl-btn { padding:12px 14px; gap:8px; }
+      .dl-btn { padding:12px 10px; gap:8px; }
+      .terminal-intro .dl-row { gap:8px; }
       .terminal-intro .dl-btn:nth-child(2) small { display:none; }
     }
     @media(max-width:940px) {
       .terminal-intro { grid-template-columns:minmax(0,1fr); padding:42px 0 65px; gap:36px; justify-items:center; }
       .intro-copy { text-align:center; }
       .terminal-intro :is(h1,.intro-label,.dl-row) { justify-content:center; }
-      .deck { width:min(690px,100%); }
+      .deck { min-width:0; width:min(690px,100%); }
       .intro-glow { top:34%; }
     }
     @media(max-width:620px) {
@@ -478,6 +354,7 @@
       .dl-row { gap:8px; }
       .terminal-intro .dl-row { margin:18px 0 10px; }
       .dl-btn { padding:11px; gap:7px; }
+      .dl-row .dl-btn { min-height:56px; }
       .dl-btn b { font-size:13px; }
       .dl-btn svg { width:19px; height:19px; }
       .deck { padding:0 10px 17px; border-radius:var(--radius-lg); }
@@ -488,30 +365,21 @@
       .tools button { min-height:40px; }
       .pane { padding:12px; height:208px; }
       .bays button { font-size:12px; }
-      .keybed { gap:7px; padding-top:12px; }
-      .keybed button { min-width:0; height:41px; }
+      .keybed { gap:5px; padding-top:12px; font-size:12px; }
+      .keybed button { min-width:0; height:41px; padding:0; }
     }
   </style>
 </head>
 <body class="ch-purple">
   <header class="site-header">
     <div class="container">
-      <!-- 底色交给 .logo-mark 的 CSS 渐变（跟主站一个做法），SVG 里只放白 / 橙的记号；
-           类名用 brand-name 而不是 wordmark —— 主站 site.js 会劫持 .wordmark
-           做「hover 打出 Azi36」的彩蛋，那是主站的梗，不该出现在产品页上 -->
-      <a class="site-logo" href="./">
-        <span class="logo-mark">
-          <svg viewBox="0 0 48 48" aria-hidden="true">
-            <path class="lm-prompt" d="M15 17 22 24 15 31" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-            <rect class="lm-cursor" x="26" y="27" width="8" height="4.5" rx="1.2" fill="#ffb02e"/>
-            <path class="lm-bar" d="M14 39h20" fill="none" stroke="rgba(255,255,255,.8)" stroke-width="3" stroke-linecap="round"/>
-            <path class="lm-fill" d="M14 39h8" fill="none" stroke="#ffb02e" stroke-width="3" stroke-linecap="round"/>
-          </svg>
-        </span>
+      <a class="site-logo" href="./" aria-label="AzTerm 首页">
+        <img class="app-mark" src="assets/img/azterm.png" width="42" height="42" alt="">
         <span class="brand-name">Az<b>Term</b></span>
       </a>
       <nav class="menu" aria-label="页内导航">
-        <a href="#features">功能</a>
+        <a href="#features">工作区</a>
+        <a href="#try">在线体验</a>
         <a href="#trust">连接与隐私</a>
         <a href="#download">下载</a>
       </nav>
@@ -521,7 +389,7 @@
           <svg class="ic-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8Z"/></svg>
         </button>
         <!-- 不能用 .nav-gh：site.js 会把那个类当站长头像的彩蛋接管，preventDefault 一律不跳转 -->
-        <a class="nav-repo" href="https://github.com/Azi-Labs/Az-terminal-tools" aria-label="GitHub 仓库" title="GitHub 仓库"><img src="assets/img/avatar.png" alt="Azi36"></a>
+        <a class="nav-repo" href="https://github.com/Azi-Labs/Az-terminal-tools" aria-label="GitHub 仓库" title="GitHub 仓库"><svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg></a>
       </div>
     </div>
   </header>
@@ -531,23 +399,77 @@
     <section class="terminal-intro">
       <div class="intro-glow" aria-hidden="true"></div>
       <div class="intro-copy">
-        <p class="intro-label">SSH / SFTP</p>
+        <p class="intro-label">SSH · SFTP · SQL</p>
         <h1>AzTerm</h1>
         <h2>一个窗口，管理多台主机。</h2>
-        <p class="intro">在同一个 SSH 会话里执行命令、传输文件和管理隧道。切换标签，随时接着上次的工作。</p>
+        <p class="intro">分屏看日志，双栏传文件，随时查看主机负载。支持 MySQL、PostgreSQL 和 Redis。</p>
         <div class="dl-row">
           <a class="dl-btn primary" id="dlPrimary" href="https://github.com/Azi-Labs/Az-terminal-tools/releases/latest">
             <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.6 10.2 4.6v6.8H3zM11.4 4.4 21 3v8.4h-9.6zM3 12.6h7.2v6.8L3 18.4zM11.4 12.6H21V21l-9.6-1.4z"/></svg>
-            <span><b>下载 <i id="dlPrimaryOS">Windows</i> 版</b><small id="dlPrimaryHint">免费 · 无需注册</small></span>
+            <span><b>下载 <i id="dlPrimaryOS">Windows</i> 版</b><small id="dlPrimaryHint">免费开源 · 无需注册</small></span>
           </a>
           <a class="dl-btn" href="https://github.com/Azi-Labs/Az-terminal-tools" target="_blank" rel="noopener">
             <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
             <span><b>查看源码</b><small>GitHub · MIT</small></span>
           </a>
         </div>
-        <p class="dl-note"><span id="verLine">免费开源</span> <a href="#download">所有平台 ↓</a></p>
+        <p class="dl-note"><span id="verLine">GitHub 正式版</span> <a href="#download">所有平台 ↓</a></p>
       </div>
 
+      <div id="features" class="preview" role="region" aria-label="AzTerm 1.0 工作区预览">
+        <div class="preview-meta">
+          <div><strong id="previewVersion">1.0 开发版预览</strong><span>·</span>示例数据</div>
+          <button type="button" id="enlarge" aria-haspopup="dialog">
+            <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M3 9V3h6m6 0h6v6M3 15v6h6m6 0h6v-6"/></svg>
+            放大查看
+          </button>
+        </div>
+        <div role="tabpanel" id="workspace" aria-labelledby="tab-terminal">
+          <button class="screen" type="button" aria-haspopup="dialog" aria-label="放大终端预览">
+            <img src="assets/img/workspace-1/terminal.webp" alt="AzTerm 1.0 终端界面" width="1450" height="930" fetchpriority="high">
+          </button>
+        </div>
+        <div class="preview-tabs" role="tablist" aria-label="工作区页面">
+          <button type="button" id="tab-home" data-view="home" data-caption="最近连接、常用命令和备忘录集中在首页。"
+            role="tab" aria-controls="workspace" aria-selected="false" tabindex="-1">首页</button>
+          <button type="button" id="tab-hosts" data-view="hosts" data-caption="按环境分组，连接前可以先测试主机是否可用。"
+            role="tab" aria-controls="workspace" aria-selected="false" tabindex="-1">连接</button>
+          <button type="button" id="tab-terminal" data-view="terminal" data-caption="一边在终端执行命令，一边查看主机负载和网络流量。"
+            role="tab" aria-controls="workspace" aria-selected="true">终端</button>
+          <button type="button" id="tab-files" data-view="files" data-caption="双栏对照本地和远程文件，传输任务可以暂停和重试。"
+            role="tab" aria-controls="workspace" aria-selected="false" tabindex="-1">文件</button>
+          <button type="button" id="tab-database" data-view="database" data-caption="通过已连接的 SSH 主机访问内网数据库，预览表时保留 SQL 草稿。"
+            role="tab" aria-controls="workspace" aria-selected="false" tabindex="-1">数据库</button>
+          <button type="button" id="tab-monitor" data-view="monitor" data-caption="查看当前会话的资源趋势，从进程列表定位占用。"
+            role="tab" aria-controls="workspace" aria-selected="false" tabindex="-1">监控</button>
+          <button type="button" id="tab-settings" data-view="settings" data-caption="调整终端字体、行高和光标样式，实时预览效果。"
+            role="tab" aria-controls="workspace" aria-selected="false" tabindex="-1">设置</button>
+        </div>
+        <p class="preview-caption" aria-live="polite">一边在终端执行命令，一边查看主机负载和网络流量。</p>
+      </div>
+    </section>
+
+    <dialog id="zoom" aria-labelledby="zoomLabel">
+      <div class="zoom-head">
+        <strong id="zoomLabel">AzTerm 1.0 · <span>终端</span></strong>
+        <button type="button" data-step="-1">上一页</button>
+        <button type="button" data-step="1">下一页</button>
+        <button type="button" id="zoomClose" autofocus>关闭</button>
+      </div>
+      <div class="zoom-body" tabindex="0"><img width="1450" height="930" alt=""></div>
+    </dialog>
+
+    <section class="playground" id="try">
+      <div class="play-copy">
+        <img src="assets/img/azterm.png" alt="" width="256" height="256">
+        <h2>在浏览器里试一试</h2>
+        <p>切换三台模拟主机，试试命令、文件传输和端口转发。所有操作都在当前页面完成，无需连接真实服务器。</p>
+        <ul>
+          <li><b>终端</b><span>输入 <code>ls</code> 查看文件，切换主机后再回来查看历史。</span></li>
+          <li><b>文件</b><span>点击文件名，在本地与远程之间模拟传输。</span></li>
+          <li><b>隧道</b><span>开启转发，看看本机端口如何连接远程服务。</span></li>
+        </ul>
+      </div>
       <div class="deck" id="shot" aria-label="AzTerm 本地模拟会话">
         <div class="deck-head">
           <span class="lamps" aria-hidden="true"><i></i><i></i><i></i></span>
@@ -601,136 +523,9 @@
       </div>
     </section>
 
-    <section id="features">
-      <h2>桌面工作区</h2>
-
-      <div class="feat" id="feat">
-        <div class="feat-list" role="tablist" aria-label="功能">
-          <button class="feat-card on" type="button" role="tab" aria-selected="true" aria-controls="fp0" data-i="0">
-            <span class="feat-tag">终端</span>
-            <b>一台服务器，一个标签</b>
-            <small>终端、文件、隧道、配置都在这个标签里翻页。掉线了自己接回来。</small>
-            <i></i>
-          </button>
-          <button class="feat-card" type="button" role="tab" aria-selected="false" aria-controls="fp1" data-i="1">
-            <span class="feat-tag">文件</span>
-            <b>传一半断了，接着传</b>
-            <small>左边本地右边远程。撞上重名先问你一句，要覆盖还是接着传。</small>
-            <i></i>
-          </button>
-          <button class="feat-card" type="button" role="tab" aria-selected="false" aria-controls="fp2" data-i="2">
-            <span class="feat-tag">编辑</span>
-            <b>远程配置文件，点开就改</b>
-            <small>Ctrl+S 直接写回原来那个路径，不落临时文件。GBK 还它 GBK。</small>
-            <i></i>
-          </button>
-          <button class="feat-card" type="button" role="tab" aria-selected="false" aria-controls="fp3" data-i="3">
-            <span class="feat-tag">隧道</span>
-            <b>内网的东西，本机直接连</b>
-            <small>端口转发和 SOCKS 代理都挂在这条连接上，跳板机也在这儿。</small>
-            <i></i>
-          </button>
-          <button class="feat-card" type="button" role="tab" aria-selected="false" aria-controls="fp4" data-i="4">
-            <span class="feat-tag">效率</span>
-            <b>不用再狂按方向键翻历史</b>
-            <small>常敲的命令存一次，以后点一下就填进终端。开箱带 45 条。</small>
-            <i></i>
-          </button>
-        </div>
-
-        <div class="feat-stage">
-          <div class="feat-panel on" id="fp0" role="tabpanel">
-            <div class="app-shot">
-              <div class="app-bar"><i></i><i></i><i></i><em>生产机 · 终端</em></div>
-              <div class="app-pane">
-                <div><span class="p">root@server</span>:<span class="dim">~</span># tail -f /var/log/app.log</div>
-                <div class="dim">14:22:07  worker 起来了</div>
-                <div class="dim">14:22:19  收工单 3 条</div>
-                <div><span class="warn">⚠</span> 网断了 <span class="dim">· 正在重连…</span></div>
-                <div><span class="ok">✓</span> 接回来了 <span class="dim">· 还是这个标签，日志接着往下滚</span></div>
-                <div class="dim">14:25:41  收工单 1 条</div>
-                <div><span class="p">root@server</span>:<span class="dim">~</span># <b class="cur"></b></div>
-              </div>
-            </div>
-          </div>
-
-          <div class="feat-panel" id="fp1" role="tabpanel">
-            <div class="app-shot">
-              <div class="app-bar"><i></i><i></i><i></i><em>文件 · 本地 ⇄ 远程</em></div>
-              <div class="fs-shot">
-                <div class="fs-side">
-                  <b>本地 · D:\deploy</b>
-                  <div class="sel"><span>dist/</span><small>目录</small></div>
-                  <div class="sel"><span>app.tar.gz</span><small>18 MB</small></div>
-                  <div><span>README.md</span><small>2 KB</small></div>
-                  <div><span>docker-compose.yml</span><small>1 KB</small></div>
-                  <div><span>.env.example</span><small>320 B</small></div>
-                </div>
-                <div class="fs-side">
-                  <b>远程 · /srv/app</b>
-                  <div><span>current/</span><small>目录</small></div>
-                  <div><span>app.tar.gz</span><small>11 MB</small></div>
-                  <div><span>logs/</span><small>目录</small></div>
-                  <div><span>docker-compose.yml</span><small>1 KB</small></div>
-                  <div><span>.env</span><small>412 B</small></div>
-                </div>
-                <div class="fs-bar">
-                  <span>↑ app.tar.gz</span><i><b></b></i><span>断点续传 · 11 / 18 MB</span>
-                </div>
-              </div>
-            </div>
-          </div>
-
-          <div class="feat-panel" id="fp2" role="tabpanel">
-            <div class="app-shot">
-              <div class="app-bar"><i></i><i></i><i></i><em>nginx.conf · 远程 · rw-r--r-- · GBK</em></div>
-              <div class="app-pane">
-                <div><span class="dim">11</span></div>
-                <div><span class="dim">12</span>  server {</div>
-                <div><span class="dim">13</span>    listen 443 ssl;</div>
-                <div><span class="dim">14</span>    server_name <span class="warn">term.azi36.com</span>;</div>
-                <div><span class="dim">15</span>    root /srv/app/current;</div>
-                <div><span class="dim">16</span>  }</div>
-                <div class="ok">✓ 刚刚存回服务器了</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="feat-panel" id="fp3" role="tabpanel">
-            <div class="app-shot">
-              <div class="app-bar"><i></i><i></i><i></i><em>隧道 · 2 条开着</em></div>
-              <div class="app-pane">
-                <div><span class="ok">●</span> 本地转发 <span class="dim">-L</span></div>
-                <div class="dim">  127.0.0.1:5432 → db.internal:5432</div>
-                <div class="dim">  psql -h 127.0.0.1 就连上内网库了</div>
-                <div><span class="ok">●</span> 动态代理 <span class="dim">-D</span></div>
-                <div class="dim">  socks5://127.0.0.1:1080 <span class="ok">· 3 条连接</span></div>
-                <div><span class="dim">○ 远程转发 -R · 没开</span></div>
-                <div class="dim">断开会话时全部自动收掉</div>
-              </div>
-            </div>
-          </div>
-
-          <div class="feat-panel" id="fp4" role="tabpanel">
-            <div class="app-shot">
-              <div class="app-bar"><i></i><i></i><i></i><em>指令库 · 45 条预设</em></div>
-              <div class="app-pane">
-                <div class="dim">磁盘</div>
-                <div><span class="ok">▶</span> 磁盘占用 <span class="dim">df -h</span></div>
-                <div><span class="ok">▶</span> 谁最占地方 <span class="dim">du -sh * | sort -rh</span></div>
-                <div class="dim">Docker</div>
-                <div><span class="ok">▶</span> 容器列表 <span class="dim">docker ps -a</span></div>
-                <div><span class="ok">▶</span> 看日志 <span class="dim">docker logs -f --tail 100</span></div>
-                <div class="dim">点一下填进终端，▶ 直接执行</div>
-              </div>
-            </div>
-          </div>
-        </div>
-      </div>
-    </section>
     <section id="download" class="install-grid">
       <div>
-      <h2>下载 AzTerm</h2>
+      <h2>下载 AzTerm 正式版</h2>
       <div class="dl-row">
         <a class="dl-btn primary" id="dlWin" href="https://github.com/Azi-Labs/Az-terminal-tools/releases/latest">
           <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M3 5.6 10.2 4.6v6.8H3zM11.4 4.4 21 3v8.4h-9.6zM3 12.6h7.2v6.8L3 18.4zM11.4 12.6H21V21l-9.6-1.4z"/></svg>
@@ -751,7 +546,7 @@
         </details>
         <details>
           <summary>支持分屏和同时输入吗？</summary>
-          <p>目前每台主机用独立标签打开，可用 Ctrl + Tab 切换。暂不支持分屏和命令广播。</p>
+          <p>支持。右键点击另一个标签即可分屏。要同时输入，在各 SSH 会话里开启同步，确认同步组内的主机后再输入命令。</p>
         </details>
         <details>
           <summary>能连接 FTP 服务器吗？</summary>
@@ -759,7 +554,7 @@
         </details>
         <details>
           <summary>换电脑后怎么迁移配置？</summary>
-          <p>将配置导出为 JSON 文件，在另一台电脑上导入。文件不含密码，连接配置也不会自动同步到云端。</p>
+          <p>在设置中导出备份，再到另一台电脑上导入。备份不含登录密码，可以选择加密导出。请保管好备份口令。</p>
         </details>
       </div>
     </section>
@@ -781,7 +576,8 @@
       </div>
       <div class="footer-cols">
         <div class="footer-col">
-          <a href="#features">功能</a>
+          <a href="#features">工作区</a>
+          <a href="#try">在线体验</a>
           <a href="#download">下载</a>
         </div>
         <div class="footer-col">
@@ -792,7 +588,7 @@
       </div>
     </div>
     <div class="container footer-meta">
-      <span>© 2026 Azi36 · MIT · No Rights Reserved.</span>
+      <span>© 2026 Azi36 · MIT License</span>
       <a class="meta-top" href="#">回到顶部 ↑</a>
     </div>
     <div class="footer-ghost" aria-hidden="true">AZTERM</div>
@@ -914,63 +710,68 @@
   render();
 })();
 
-/* ---------- 功能轮播 ----------
-   左边点哪张，右边换哪张；不点就自己往下轮。
-   鼠标停在上面、或者用户自己点过，就别再抢他的视线。 */
-(function () {
-  var box = document.getElementById('feat');
-  if (!box) return;
-  var cards = [].slice.call(box.querySelectorAll('.feat-card'));
-  var panels = [].slice.call(box.querySelectorAll('.feat-panel'));
-  if (!cards.length) return;
+// 界面截图只加载当前页，跟随站点的手动主题和系统偏好。
+(() => {
+  const preview = document.getElementById('features');
+  const tabs = [...preview.querySelectorAll('[role="tab"]')];
+  const panel = document.getElementById('workspace');
+  const screen = panel.querySelector('button');
+  const image = screen.querySelector('img');
+  const zoom = document.getElementById('zoom');
+  const zoomImage = zoom.querySelector('img');
+  const system = matchMedia('(prefers-color-scheme: dark)');
+  let current = tabs.findIndex(tab => tab.getAttribute('aria-selected') === 'true');
 
-  var STEP = 6000;
-  var slow = window.matchMedia('(prefers-reduced-motion: reduce)').matches;
-  var at = 0, timer = null, stopped = slow;
-
-  function show(n, byUser) {
-    at = (n + cards.length) % cards.length;
-    cards.forEach(function (c, i) {
-      var on = i === at;
-      c.classList.toggle('on', on);
-      c.setAttribute('aria-selected', String(on));
-      // 重启进度条动画：不这么干，同一个元素上的 animation 不会重放
-      if (on) { c.querySelector('i').style.animation = 'none'; void c.offsetWidth; c.querySelector('i').style.animation = ''; }
-    });
-    panels.forEach(function (p, i) { p.classList.toggle('on', i === at); });
-    if (byUser) stop();
+  function render() {
+    const tab = tabs[current];
+    const name = tab.textContent;
+    const mode = document.documentElement.dataset.theme;
+    const dark = mode ? mode === 'dark' : system.matches;
+    image.src = 'assets/img/workspace-1/' + tab.dataset.view + (dark ? '-dark' : '') + '.webp';
+    image.alt = 'AzTerm 1.0 ' + name + '界面';
+    screen.setAttribute('aria-label', '放大' + name + '预览');
+    panel.setAttribute('aria-labelledby', tab.id);
+    preview.querySelector('.preview-caption').textContent = tab.dataset.caption;
+    if (zoom.open) {
+      zoom.querySelector('#zoomLabel span').textContent = name;
+      zoomImage.src = image.src;
+      zoomImage.alt = image.alt;
+      zoom.querySelector('.zoom-body').scrollLeft = 0;
+    }
   }
 
-  function tick() { if (stopped || box.classList.contains("paused")) return; clearTimeout(timer); timer = setTimeout(function () { show(at + 1); tick(); }, STEP); }
-  function stop() { stopped = true; clearTimeout(timer); box.classList.remove('paused'); }
-
-  box.addEventListener('focusin', stop);
-  cards.forEach(function (c, i) {
-    c.addEventListener('click', function () { show(i, true); });
-    // 键盘：左右方向键在卡片之间走，跟 tablist 的惯例一致
-    c.addEventListener('keydown', function (e) {
-      if (e.key !== 'ArrowDown' && e.key !== 'ArrowRight' && e.key !== 'ArrowUp' && e.key !== 'ArrowLeft') return;
-      e.preventDefault();
-      var next = (e.key === 'ArrowDown' || e.key === 'ArrowRight') ? i + 1 : i - 1;
-      show(next, true);
-      cards[at].focus();
+  function select(index) {
+    current = (index + tabs.length) % tabs.length;
+    tabs.forEach((tab, i) => {
+      tab.tabIndex = i === current ? 0 : -1;
+      tab.setAttribute('aria-selected', String(i === current));
     });
+    render();
+  }
+
+  function navigate(event) {
+    if (event.target.matches('.zoom-body') && event.target.scrollWidth > event.target.clientWidth) return;
+    const targets = { ArrowLeft:current - 1, ArrowRight:current + 1, Home:0, End:tabs.length - 1 };
+    if (!(event.key in targets) || event.altKey || event.metaKey || event.ctrlKey) return;
+    event.preventDefault();
+    select(targets[event.key]);
+    if (!zoom.open) tabs[current].focus();
+  }
+  tabs.forEach((tab, i) => {
+    tab.onclick = () => select(i);
+    tab.onkeydown = navigate;
   });
-
-  // 鼠标停在上面就先别翻页，人正看着呢
-  box.addEventListener('mouseenter', function () { if (!stopped) { clearTimeout(timer); box.classList.add('paused'); } });
-  box.addEventListener('mouseleave', function () { if (!stopped) { box.classList.remove('paused'); tick(); } });
-
-  if (!stopped) {
-    box.style.setProperty('--dur', STEP + 'ms');
-    // 滚到这块才开始轮，没看见的时候空转没意义
-    if ('IntersectionObserver' in window) {
-      var io = new IntersectionObserver(function (es) {
-        es.forEach(function (e) { if (e.isIntersecting) { tick(); io.disconnect(); } });
-      }, { threshold: 0.25 });
-      io.observe(box);
-    } else { tick(); }
-  }
+  document.getElementById('enlarge').onclick = screen.onclick = () => {
+    zoom.showModal();
+    render();
+  };
+  zoom.querySelectorAll('[data-step]').forEach(b => b.onclick = () => select(current + Number(b.dataset.step)));
+  zoom.onkeydown = navigate;
+  document.getElementById('zoomClose').onclick = () => zoom.close();
+  zoom.onclick = e => { if (e.target === zoom) zoom.close(); };
+  new MutationObserver(render).observe(document.documentElement, { attributes:true, attributeFilter:['data-theme'] });
+  system.addEventListener?.('change', render);
+  render();
 })();
 
 // 按当前系统把主按钮指向对应的包
@@ -987,15 +788,23 @@ if (isMac) document.getElementById("dlPrimaryOS").textContent = "macOS";
 if (isMac) document.querySelector("#dlPrimary svg").replaceWith(document.querySelector("#dlMac svg").cloneNode(true));
 if (needsChoice) document.querySelector("#dlPrimary svg").remove();
 
+// 界面预览与正式版下载分开，正式发布后不再显示开发版标记。
+function showRelease(tag, date) {
+  var version = String(tag).replace(/^v/i, "");
+  document.getElementById("previewVersion").textContent =
+    parseInt(version, 10) >= 1 ? "1.0 工作区预览" : "1.0 开发版预览";
+  var published = date && !isNaN(Date.parse(date))
+    ? new Date(date).toLocaleDateString('sv-SE', { timeZone:'Asia/Shanghai' }) : '';
+  document.getElementById("verLine").textContent =
+    "正式版 v" + version + (published ? " · " + published + " 发布" : "");
+}
+
 // 版本号先问自己的后端（国内直达），只为了把版本号显示出来；安装包仍在 GitHub
 fetch("https://api.azi36.com/release/az-term", { cache: "no-store" })
   .then(function (r) { return r.ok ? r.json() : Promise.reject(r.status); })
   .then(function (rel) {
     if (!rel || !rel.version || releaseLoaded) return;
-    var date = (rel.pubDate || "").slice(0, 10);
-    document.getElementById("verLine").textContent =
-      "最新版 v" + rel.version + (date ? " · " + date + " 发布" : "");
-    document.getElementById("dlPrimaryHint").textContent = "v" + rel.version + " · 免费无需注册";
+    showRelease(rel.version, rel.pubDate);
   })
   .catch(function () {});
 
@@ -1013,13 +822,11 @@ fetch("https://api.github.com/repos/Azi-Labs/Az-terminal-tools/releases/latest")
     };
     var win = find(/\.msi$/i) || find(/\.exe$/i);
     var mac = find(/\.dmg$/i);
-    var date = (rel.published_at || "").slice(0, 10);
     var size = function (url) {
       var hit = assets.filter(function (a) { return a.browser_download_url === url; })[0];
       return hit ? " · " + Math.round(hit.size / 1048576) + " MB" : "";
     };
-    document.getElementById("verLine").textContent =
-      "最新版 " + rel.tag_name + (date ? " · " + date + " 发布" : "");
+    showRelease(rel.tag_name, rel.published_at);
     if (win) {
       document.getElementById("dlWin").href = win;
       document.getElementById("dlWinHint").textContent = (/\.exe$/i.test(win) ? ".exe" : ".msi") + " 安装包 · " + rel.tag_name + size(win);
@@ -1031,7 +838,6 @@ fetch("https://api.github.com/repos/Azi-Labs/Az-terminal-tools/releases/latest")
     var primary = isMac ? mac : win;
     if (primary && !needsChoice) {
       document.getElementById("dlPrimary").href = primary;
-      document.getElementById("dlPrimaryHint").textContent = rel.tag_name + " · 免费无需注册";
     }
   })
   .catch(function () {});
