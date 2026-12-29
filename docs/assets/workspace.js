@@ -251,15 +251,19 @@
 
 // 下载区只认正式发布的安装包。
 (() => {
-  // 按当前系统把主按钮指向对应的包
-  var isMac = /Mac/.test(navigator.platform || navigator.userAgent) && navigator.maxTouchPoints < 2;
-  var needsChoice = !isMac && !/Win/.test(navigator.platform);
+  // iOS 可能报告 MacIntel，桌面模式的 iPad 还会使用 Mac UA。
+  // 仅在识别 Mac 时检查触摸点，避免误判带触屏的 Windows 电脑。
+  var platform = navigator.platform || navigator.userAgent;
+  var mobile = navigator.userAgentData?.mobile || /iPhone|iPad|iPod|Android|Mobile/i.test(navigator.userAgent);
+  var isMac = !mobile && /Mac/.test(platform) && !navigator.maxTouchPoints;
+  var isWin = !mobile && /Win/.test(platform);
+  var needsChoice = !isMac && !isWin;
   if (needsChoice) {
     var action = document.getElementById("dlPrimary");
     action.href="#download";
     action.querySelector("b").textContent="选择桌面版本";
   }
-  document.getElementById("dlWin").classList.toggle("primary", !isMac && !needsChoice);
+  document.getElementById("dlWin").classList.toggle("primary", isWin);
   document.getElementById("dlMac").classList.toggle("primary", isMac);
   if (isMac) document.getElementById("dlPrimaryOS").textContent = "macOS";
   if (isMac) document.querySelector("#dlPrimary svg").replaceWith(document.querySelector("#dlMac svg").cloneNode(true));
