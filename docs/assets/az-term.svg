@@ -1,13 +1,72 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 100 100" width="1024" height="1024" role="img" aria-label="AzTerm">
+  <title>AzTerm</title>
   <defs>
-    <linearGradient id="g" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#017d85"/>
-      <stop offset="1" stop-color="#00806a"/>
+    <linearGradient id="ceramic" x1=".28" y1="0" x2=".7" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".39" stop-color="#fafbff"/>
+      <stop offset="1" stop-color="#e9e3ff"/>
+    </linearGradient>
+    <linearGradient id="lip" x1="0" y1="0" x2=".18" y2="1">
+      <stop offset="0" stop-color="#ffffff"/>
+      <stop offset=".45" stop-color="#ffffff"/>
+      <stop offset="1" stop-color="#c4cbdf"/>
+    </linearGradient>
+    <linearGradient id="rim" x1=".18" y1="0" x2=".62" y2="1">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".97"/>
+      <stop offset=".28" stop-color="#ffffff" stop-opacity=".66"/>
+      <stop offset=".52" stop-color="#ffffff" stop-opacity=".2"/>
+      <stop offset=".84" stop-color="#ffffff" stop-opacity=".38"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity=".8"/>
+    </linearGradient>
+    <filter id="lift" x="-40%" y="-45%" width="180%" height="200%" color-interpolation-filters="sRGB">
+      <feGaussianBlur in="SourceAlpha" stdDeviation="3.1"/>
+      <feOffset dx="0" dy="4.1" result="offset"/>
+      <feFlood flood-color="#39209a" flood-opacity="0.28"/>
+      <feComposite in2="offset" operator="in"/>
+      <feMerge><feMergeNode/><feMergeNode in="SourceGraphic"/></feMerge>
+    </filter>
+    <linearGradient id="key" x1=".24" y1=".02" x2=".64" y2=".72">
+      <stop offset="0" stop-color="#9ad6ff"/>
+      <stop offset=".22" stop-color="#5e94ff"/>
+      <stop offset=".53" stop-color="#5351fa"/>
+      <stop offset="1" stop-color="#3e1696"/>
+    </linearGradient>
+    <linearGradient id="face" x1=".52" y1=".17" x2=".13" y2=".9">
+      <stop offset="0" stop-color="#a78bff"/>
+      <stop offset=".26" stop-color="#8c57fe"/>
+      <stop offset=".61" stop-color="#6e3bec"/>
+      <stop offset="1" stop-color="#4935ce"/>
+    </linearGradient>
+    <linearGradient id="side" x1="0" y1=".1" x2=".15" y2=".91">
+      <stop offset="0" stop-color="#6367ff"/>
+      <stop offset="0.333" stop-color="#4732d2"/>
+      <stop offset="0.667" stop-color="#29107f"/>
+      <stop offset="1" stop-color="#6723c6"/>
+    </linearGradient>
+    <linearGradient id="caret" x1=".16" y1="0" x2=".7" y2=".83">
+      <stop offset="0" stop-color="#89ffdd"/>
+      <stop offset="0.333" stop-color="#18dcdd"/>
+      <stop offset="0.667" stop-color="#10adf6"/>
+      <stop offset="1" stop-color="#4576ff"/>
+    </linearGradient>
+    <linearGradient id="shine" x1=".32" y1="-.04" x2=".51" y2=".9">
+      <stop offset="0" stop-color="#ffffff" stop-opacity=".63"/>
+      <stop offset="1" stop-color="#ffffff" stop-opacity="0"/>
     </linearGradient>
   </defs>
-  <rect width="48" height="48" rx="11" fill="url(#g)"/>
-  <path d="M15 17 22 24 15 31" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
-  <rect x="26" y="27" width="8" height="4.5" rx="1.2" fill="#ffb02e"/>
-  <path d="M14 39h20" stroke="rgba(255,255,255,.82)" stroke-width="3" stroke-linecap="round"/>
-  <path d="M14 39h8" stroke="#ffb02e" stroke-width="3" stroke-linecap="round"/>
+  <path d="M29 0H71C82 0 86 1.2 90.5 4.4A21 21 0 0 1 95.6 9.5C98.8 14 100 18 100 29V71C100 82 98.8 86 95.6 90.5A21 21 0 0 1 90.5 95.6C86 98.8 82 100 71 100H29C18 100 14 98.8 9.5 95.6A21 21 0 0 1 4.4 90.5C1.2 86 0 82 0 71V29C0 18 1.2 14 4.4 9.5A21 21 0 0 1 9.5 4.4C14 1.2 18 0 29 0Z" fill="url(#ceramic)"/>
+  <path d="M29 0H71C82 0 86 1.2 90.5 4.4A21 21 0 0 1 95.6 9.5C98.8 14 100 18 100 29V71C100 82 98.8 86 95.6 90.5A21 21 0 0 1 90.5 95.6C86 98.8 82 100 71 100H29C18 100 14 98.8 9.5 95.6A21 21 0 0 1 4.4 90.5C1.2 86 0 82 0 71V29C0 18 1.2 14 4.4 9.5A21 21 0 0 1 9.5 4.4C14 1.2 18 0 29 0Z" fill="none" stroke="url(#lip)" stroke-width="1.22" transform="translate(.66 .66) scale(.9868)"/>
+  <path d="M29 0H71C82 0 86 1.2 90.5 4.4A21 21 0 0 1 95.6 9.5C98.8 14 100 18 100 29V71C100 82 98.8 86 95.6 90.5A21 21 0 0 1 90.5 95.6C86 98.8 82 100 71 100H29C18 100 14 98.8 9.5 95.6A21 21 0 0 1 4.4 90.5C1.2 86 0 82 0 71V29C0 18 1.2 14 4.4 9.5A21 21 0 0 1 9.5 4.4C14 1.2 18 0 29 0Z" fill="none" stroke="#6b7fa9" stroke-opacity=".20" stroke-width=".45" transform="translate(.24 .24) scale(.9952)"/>
+  <g filter="url(#lift)" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M18.7 31.9Q16.1 29.4 18.7 26.6L24.5 20.8Q27.1 18.1 29.9 20.8L53.5 43.7Q59.1 49 53.5 54.5L29.9 77.4Q27.2 80.1 24.5 77.4L18.7 71.7Q16 69 18.7 66.3L36.6 49.1Z" fill="url(#side)" transform="translate(0 2.3)"/>
+    <path d="M18.7 31.9Q16.1 29.4 18.7 26.6L24.5 20.8Q27.1 18.1 29.9 20.8L53.5 43.7Q59.1 49 53.5 54.5L29.9 77.4Q27.2 80.1 24.5 77.4L18.7 71.7Q16 69 18.7 66.3L36.6 49.1Z" fill="url(#side)" transform="translate(0 1.15)"/>
+    <path d="M18.7 31.9Q16.1 29.4 18.7 26.6L24.5 20.8Q27.1 18.1 29.9 20.8L53.5 43.7Q59.1 49 53.5 54.5L29.9 77.4Q27.2 80.1 24.5 77.4L18.7 71.7Q16 69 18.7 66.3L36.6 49.1Z" fill="url(#key)" stroke="url(#rim)" stroke-width=".7"/>
+    <path d="M18.7 31.9Q16.1 29.4 18.7 26.6L24.5 20.8Q27.1 18.1 29.9 20.8L44 34.5Q34.9 32.6 28.7 41.5Z" fill="url(#shine)"/>
+    <path d="M18.7 66.3L36.6 49.1Q42.6 43.5 51.5 44.1C52.6 44.2 53.7 44.5 54.5 44.8Q58.6 49.4 53.5 54.5L29.9 77.4Q27.2 80.1 24.5 77.4L18.7 71.7Q16 69 18.7 66.3Z" fill="url(#face)" stroke="url(#rim)" stroke-width=".63"/>
+    <path d="M19 66.3L36.6 49.1Q42.6 43.5 51.5 44.1" fill="none" stroke="#ffffff" stroke-width="0.68" stroke-opacity="0.75"/>
+    <path d="M53.099999999999994 64.6H79.60000000000001Q83.9 64.6 83.9 68.89999999999999V73.5Q83.9 77.8 79.60000000000001 77.8H53.099999999999994Q48.8 77.8 48.8 73.5V68.89999999999999Q48.8 64.6 53.099999999999994 64.6Z" fill="#3c4bec" transform="translate(0 2.1)"/>
+    <path d="M53.099999999999994 64.6H79.60000000000001Q83.9 64.6 83.9 68.89999999999999V73.5Q83.9 77.8 79.60000000000001 77.8H53.099999999999994Q48.8 77.8 48.8 73.5V68.89999999999999Q48.8 64.6 53.099999999999994 64.6Z" fill="#3c4bec" transform="translate(0 1.05)"/>
+    <path d="M53.099999999999994 64.6H79.60000000000001Q83.9 64.6 83.9 68.89999999999999V73.5Q83.9 77.8 79.60000000000001 77.8H53.099999999999994Q48.8 77.8 48.8 73.5V68.89999999999999Q48.8 64.6 53.099999999999994 64.6Z" fill="url(#caret)" stroke="url(#rim)" stroke-width=".7"/>
+    <path d="M50.9 67.3Q51 65.8 53.8 65.8H67" fill="none" stroke="#ffffff" stroke-width="0.78" stroke-opacity="0.68"/>
+  </g>
 </svg>

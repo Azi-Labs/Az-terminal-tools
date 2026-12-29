@@ -297,33 +297,16 @@ main.container { padding-top: 44px; padding-bottom: 96px; }
   letter-spacing: .02em;
 }
 
-/* Logo 徽标：山峰 A + 小太阳（底色跟随频道主题） */
+/* 页脚链接沿用 Azi36 站标。 */
 .site-logo .logo-mark {
   width: 26px;
   height: 26px;
   display: block;
-  border-radius: 8px;
-  background: var(--grad-brand);
-  transition: transform .25s var(--ease);
 }
-
-.site-logo .logo-mark svg { width: 100%; height: 100%; display: block; overflow: visible; }
-
-/* hover 生长：^ 的描边从 0 画到 100%，· 的点随后从无到有弹出来 */
-.site-logo .logo-mark svg path { stroke-dasharray: 48; stroke-dashoffset: 0; }
-
-.site-logo .logo-mark svg circle { transform-box: fill-box; transform-origin: center; }
-
-/* 只在 hover「图标」时表演，hover 文字不触发 */
-.logo-mark:hover { transform: rotate(-8deg) scale(1.08); }
-
-.logo-mark:hover svg path { animation: logo-draw .6s var(--ease) both; }
-
-.logo-mark:hover svg circle { animation: logo-dot .5s .34s var(--ease) both; }
-
-@keyframes logo-draw { from { stroke-dashoffset: 48; } to { stroke-dashoffset: 0; } }
-
-@keyframes logo-dot { 0% { transform: scale(0); } 70% { transform: scale(1.35); } 100% { transform: scale(1); } }
+@media (prefers-reduced-motion: no-preference) {
+  .logo-mark { transition: transform .25s var(--ease); }
+  .logo-mark:hover { transform: rotate(-8deg) scale(1.08); }
+}
 
 .site-logo span.wordmark b { color: var(--brand); font-weight: 700; }
 
