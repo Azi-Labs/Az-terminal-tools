@@ -122,6 +122,20 @@
     pane='terminal'; render(); run(b.dataset.command);
   });
   input.oninput = () => { current().draft=input.value; current().cursor=current().records.length; };
+  // Safari 收起地址栏、展开软键盘后，命令行有时仍被键盘工具条盖住。
+  // 只在输入框聚焦且可见高度缩小时纠正位置，手动滚动不跟随。
+  const viewport = window.visualViewport;
+  if (viewport) {
+    const revealPrompt = () => {
+      if (document.activeElement !== input || viewport.scale !== 1 || viewport.height >= innerHeight) return;
+      const y = input.getBoundingClientRect().bottom - viewport.offsetTop;
+      if (y > viewport.height - 42) {
+        window.scrollBy({top:y - viewport.height * .68, behavior:'instant'});
+      }
+    };
+    input.addEventListener('focus', () => viewport.addEventListener('resize',revealPrompt));
+    input.addEventListener('blur', () => viewport.removeEventListener('resize',revealPrompt));
+  }
   input.onkeydown = event => {
     if (event.isComposing || !['ArrowUp','ArrowDown'].includes(event.key)) return;
     event.preventDefault();
